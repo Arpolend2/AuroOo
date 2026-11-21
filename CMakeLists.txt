@@ -60,7 +60,7 @@ install(DIRECTORY qml
 install(FILES ${TRANSLATION_FILES}
     DESTINATION share/${PROJECT_NAME}/translations
 )
-install(FILES LICENSES/UIComponentGallery-BSD-3-Clause.txt
+install(FILES LICENSE LICENSES/UIComponentGallery-BSD-3-Clause.txt
     DESTINATION share/${PROJECT_NAME}/licenses
 )
 install(FILES ${PROJECT_NAME}.desktop
@@ -76,6 +76,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/QtCreatorDeployment.txt"
 
 add_custom_target(distfiles SOURCES
     README.md
+    LICENSE
     LICENSES/UIComponentGallery-BSD-3-Clause.txt
     translations/nextaurocloud_ru.ts
     CMakeLists.txt

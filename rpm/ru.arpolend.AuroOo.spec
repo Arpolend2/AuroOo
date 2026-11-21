@@ -3,7 +3,7 @@ Summary:    AuroOo file browser
 Version:    1.4
 Release:    1
 Group:      Qt/Qt
-License:    Proprietary
+License:    WTFPL AND BSD-3-Clause
 URL:        https://nextcloud.com/
 Source0:    %{name}-%{version}.tar.bz2
 
