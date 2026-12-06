@@ -2,6 +2,61 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="ru_RU">
 <context>
+    <name>FilesPage</name>
+    <message>
+        <source>Files</source>
+        <translation>Файлы</translation>
+    </message>
+    <message>
+        <source>Connecting…</source>
+        <translation>Подключение…</translation>
+    </message>
+    <message>
+        <source>Retry connection</source>
+        <translation>Повторить подключение</translation>
+    </message>
+    <message>
+        <source>Upload</source>
+        <translation>Загрузить на сервер</translation>
+    </message>
+    <message>
+        <source>Sync now</source>
+        <translation>Синхронизировать</translation>
+    </message>
+    <message>
+        <source>Last synced: %1</source>
+        <translation>Последняя синхронизация: %1</translation>
+    </message>
+    <message>
+        <source>Not synced yet</source>
+        <translation>Ещё не синхронизировано</translation>
+    </message>
+    <message>
+        <source>More</source>
+        <translation>Ещё</translation>
+    </message>
+    <message>
+        <source>Sign out</source>
+        <translation>Выйти</translation>
+    </message>
+    <message>
+        <source>Storage information unavailable</source>
+        <translation>Сведения о хранилище недоступны</translation>
+    </message>
+    <message>
+        <source>Storage: %1 used, %2 available (unlimited quota)</source>
+        <translation>Хранилище: занято %1, доступно %2 (без ограничения квоты)</translation>
+    </message>
+    <message>
+        <source>Storage: %1 used (unlimited quota)</source>
+        <translation>Хранилище: занято %1 (без ограничения квоты)</translation>
+    </message>
+    <message>
+        <source>Storage: %1 used / %2 total (%3 available)</source>
+        <translation>Хранилище: занято %1 из %2 (доступно %3)</translation>
+    </message>
+</context>
+<context>
     <name>CoverPage</name>
     <message>
         <source>No recent files in saved listings</source>
@@ -55,8 +110,8 @@
         <translation>Перестать синхронизировать с устройством</translation>
     </message>
     <message>
-        <source>Keep synced on device</source>
-        <translation>Синхронизировать с устройством</translation>
+        <source>Always keep on device</source>
+        <translation>Всегда хранить на устройстве</translation>
     </message>
     <message>
         <source>Rename</source>

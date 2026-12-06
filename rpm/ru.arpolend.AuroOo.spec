@@ -1,7 +1,7 @@
 Name:       ru.arpolend.AuroOo
 Summary:    AuroOo file browser
-Version:    1.4
-Release:    1
+Version:    1.5.0
+Release:    2
 Group:      Qt/Qt
 License:    WTFPL AND BSD-3-Clause
 URL:        https://nextcloud.com/

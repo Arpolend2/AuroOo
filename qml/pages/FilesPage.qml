@@ -54,6 +54,44 @@ Page {
         navigateToPath(navigationHistory[next])
     }
 
+    function formatSize(bytes) {
+        var units = ["B", "KB", "MB", "GB", "TB"]
+        var size = Number(bytes)
+        var unit = 0
+        while (size >= 1024 && unit < units.length - 1) {
+            size /= 1024
+            unit += 1
+        }
+        return (unit === 0 ? size : size.toFixed(1)) + " " + units[unit]
+    }
+
+    function storageQuotaText() {
+        var quota = nextcloudClient.storageQuota
+        if (quota.used === undefined)
+            return qsTr("Storage information unavailable")
+        if (quota.unlimited) {
+            if (quota.available !== undefined)
+                return qsTr("Storage: %1 used, %2 available (unlimited quota)")
+                        .arg(formatSize(quota.used))
+                        .arg(formatSize(quota.available))
+            return qsTr("Storage: %1 used (unlimited quota)")
+                    .arg(formatSize(quota.used))
+        }
+        return qsTr("Storage: %1 used / %2 total (%3 available)")
+                .arg(formatSize(quota.used))
+                .arg(formatSize(quota.total))
+                .arg(formatSize(quota.available))
+    }
+
+    function syncStatusContext() {
+        var lastSyncText = nextcloudClient.lastSync.length > 0
+                ? qsTr("Last synced: %1").arg(
+                      Qt.formatDateTime(new Date(nextcloudClient.lastSync),
+                                        "yyyy-MM-dd hh:mm"))
+                : qsTr("Not synced yet")
+        return qsTr("Sync now") + "\n" + lastSyncText
+    }
+
     Connections {
         target: nextcloudClient
         onListingRefreshRequested: nextcloudClient.refreshQuota()
@@ -133,11 +171,123 @@ Page {
         }
     }
 
+    AppBar {
+        id: filesAppBar
+        objectName: "filesAppBar"
+        anchors.top: statusMessages.bottom
+        width: parent.width
+        headerText: page.activePath.length > 0 ? page.activePath : qsTr("Files")
+        maximumHeaderWidth: Theme.dp(180)
+
+        AppBarButton {
+            id: storageAction
+            objectName: "storageAction"
+            preferredWidth: Theme.dp(80)
+            context: page.storageQuotaText()
+            Accessible.name: context
+
+            readonly property var quota: nextcloudClient.storageQuota
+            readonly property bool hasLimit: quota.used !== undefined
+                                             && !quota.unlimited
+                                             && quota.total !== undefined
+                                             && Number(quota.total) > 0
+            readonly property real fraction: hasLimit
+                                             ? Math.max(0, Math.min(1, Number(quota.used) / Number(quota.total)))
+                                             : 0
+
+            Column {
+                anchors.centerIn: parent
+                width: Theme.dp(64)
+                spacing: Theme.paddingSmall
+
+                Label {
+                    objectName: "storageUsageLabel"
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: Theme.fontSizeExtraSmall
+                    text: storageAction.hasLimit ? Math.round(storageAction.fraction * 100) + "%"
+                          : storageAction.quota.unlimited ? "∞" : "—"
+                }
+
+                Rectangle {
+                    objectName: "storageProgressTrack"
+                    width: parent.width
+                    height: Theme.dp(4)
+                    radius: height / 2
+                    color: Theme.secondaryColor
+                    visible: storageAction.hasLimit
+
+                    Rectangle {
+                        objectName: "storageProgressFill"
+                        width: parent.width * storageAction.fraction
+                        height: parent.height
+                        radius: height / 2
+                        color: Theme.highlightColor
+                    }
+                }
+            }
+        }
+
+        AppBarButton {
+            objectName: "reconnectAction"
+            context: nextcloudClient.busy ? qsTr("Connecting…") : qsTr("Retry connection")
+            icon.source: "image://theme/icon-m-refresh"
+            visible: !nextcloudClient.onlineReady
+            enabled: !nextcloudClient.busy
+            onClicked: nextcloudClient.retryConnection()
+        }
+        AppBarButton {
+            objectName: "uploadAction"
+            context: qsTr("Upload")
+            icon.source: "image://theme/icon-m-upload"
+            enabled: nextcloudClient.onlineReady && !nextcloudClient.fileOperationInProgress
+            onClicked: pageStack.push(Qt.resolvedUrl("UploadPicker.qml"),
+                                      { "uploadDestination": page.activePath })
+        }
+        AppBarButton {
+            objectName: "syncNowAction"
+            context: page.syncStatusContext()
+            icon.source: "image://theme/icon-m-refresh"
+            visible: nextcloudClient.onlineReady
+            enabled: nextcloudClient.persistentFeaturesAvailable
+                     && !nextcloudClient.syncing
+                     && !nextcloudClient.backgroundSyncing
+                     && !nextcloudClient.fileOperationInProgress
+            onClicked: nextcloudClient.syncNow()
+        }
+        AppBarButton {
+            objectName: "moreAction"
+            context: qsTr("More")
+            Accessible.name: context
+            icon.source: "image://theme/icon-m-menu"
+            onClicked: morePopup.open()
+
+            PopupMenu {
+                id: morePopup
+                objectName: "morePopup"
+                preferredWidth: Math.min(page.width - 2 * Theme.horizontalPageMargin, Theme.dp(420))
+                headerBackground: PopupMenuHeader.SolidBackground
+                headerText: qsTr("More")
+
+                PopupMenuItem {
+                    objectName: "signOutAction"
+                    text: qsTr("Sign out")
+                    enabled: !nextcloudClient.fileOperationInProgress
+                    onClicked: {
+                        nextcloudClient.logout()
+                        if (!nextcloudClient.authenticated)
+                            pageStack.replace(Qt.resolvedUrl("LoginPage.qml"))
+                    }
+                }
+            }
+        }
+    }
+
     SplitView {
         id: splitView
         objectName: "fileBrowserSplitView"
         anchors {
-            top: statusMessages.bottom
+            top: filesAppBar.bottom
             left: parent.left
             right: parent.right
             bottom: parent.bottom
@@ -169,7 +319,6 @@ Page {
 
             FileBrowserPanel {
                 id: browserFolderPanel
-                showPulley: page.activePath === path
                 openChildPath: {
                     if (!splitView.multiPanel)
                         return ""
@@ -179,8 +328,6 @@ Page {
                     }
                     return ""
                 }
-                onUploadRequested: pageStack.push(Qt.resolvedUrl("UploadPicker.qml"),
-                                                  { "uploadDestination": path })
                 onPanelActivated: {
                     if (page.activePath !== folderPath) {
                         page.activePath = folderPath

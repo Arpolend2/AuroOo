@@ -6,11 +6,9 @@ Item {
     objectName: "fileBrowserPanel"
 
     property string path: ""
-    property bool showPulley: true
     property string openChildPath: ""
     signal folderActivated(string folderPath, string parentPath)
     signal panelActivated(string folderPath)
-    signal uploadRequested()
 
     Component.onCompleted: nextcloudClient.loadDirectory(path)
     onPathChanged: nextcloudClient.loadDirectory(path)
@@ -32,81 +30,6 @@ Item {
                 MouseArea {
                     anchors.fill: parent
                     onClicked: panel.panelActivated(panel.path)
-                }
-            }
-
-            Loader {
-                objectName: "pulleyLoader"
-                active: panel.showPulley
-                sourceComponent: Component {
-                    PullDownMenu {
-                        objectName: "browserPullDownMenu"
-                        flickable: fileList
-                        MenuLabel {
-                            objectName: "appInfoMenuLabel"
-                            text: "AuroOo " + Qt.application.version + "\ngithub.com/Arpolend2/AuroOo"
-                        }
-                        MenuLabel {
-                            objectName: "storageQuotaMenuLabel"
-                            text: {
-                                var quota = nextcloudClient.storageQuota
-                                if (quota.used === undefined)
-                                    return qsTr("Storage information unavailable")
-                                if (quota.unlimited) {
-                                    if (quota.available !== undefined)
-                                        return qsTr("Storage: %1 used, %2 available (unlimited quota)")
-                                                .arg(panel.formatSize(quota.used))
-                                                .arg(panel.formatSize(quota.available))
-                                    return qsTr("Storage: %1 used (unlimited quota)")
-                                            .arg(panel.formatSize(quota.used))
-                                }
-                                return qsTr("Storage: %1 used / %2 total (%3 available)")
-                                        .arg(panel.formatSize(quota.used))
-                                        .arg(panel.formatSize(quota.total))
-                                        .arg(panel.formatSize(quota.available))
-                            }
-                        }
-                        MenuLabel {
-                            objectName: "lastSyncMenuLabel"
-                            text: nextcloudClient.lastSync.length > 0
-                                  ? qsTr("Last synced: %1").arg(
-                                        Qt.formatDateTime(new Date(nextcloudClient.lastSync),
-                                                          "yyyy-MM-dd hh:mm"))
-                                  : qsTr("Not synced yet")
-                        }
-                        MenuItem {
-                            objectName: "reconnectAction"
-                            text: nextcloudClient.busy ? qsTr("Connecting…") : qsTr("Retry connection")
-                            visible: !nextcloudClient.onlineReady
-                            enabled: !nextcloudClient.busy
-                            onClicked: nextcloudClient.retryConnection()
-                        }
-                        MenuItem {
-                            objectName: "uploadAction"
-                            text: qsTr("Upload")
-                            enabled: nextcloudClient.onlineReady && !nextcloudClient.fileOperationInProgress
-                            onClicked: panel.uploadRequested()
-                        }
-                        MenuItem {
-                            objectName: "syncNowAction"
-                            text: qsTr("Sync now")
-                            enabled: nextcloudClient.onlineReady && nextcloudClient.persistentFeaturesAvailable
-                                     && !nextcloudClient.syncing
-                                     && !nextcloudClient.backgroundSyncing
-                                     && !nextcloudClient.fileOperationInProgress
-                            onClicked: nextcloudClient.syncNow()
-                        }
-                        MenuItem {
-                            objectName: "signOutAction"
-                            text: qsTr("Sign out")
-                            enabled: !nextcloudClient.fileOperationInProgress
-                            onClicked: {
-                                nextcloudClient.logout()
-                                if (!nextcloudClient.authenticated)
-                                    pageStack.replace(Qt.resolvedUrl("LoginPage.qml"))
-                            }
-                        }
-                    }
                 }
             }
 
@@ -342,7 +265,7 @@ Item {
                                       ? qsTr("Saved by a parent folder")
                                       : modelData.isExplicitlyPinned
                                         ? qsTr("Stop syncing to device")
-                                        : qsTr("Keep synced on device")
+                                        : qsTr("Always keep on device")
                             enabled: nextcloudClient.onlineReady && nextcloudClient.persistentFeaturesAvailable
                                      && (!modelData.isPinned
                                          || modelData.isExplicitlyPinned)
