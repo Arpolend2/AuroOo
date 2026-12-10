@@ -3,7 +3,7 @@ Summary:    AuroOo file browser
 Version:    1.5.0
 Release:    2
 Group:      Qt/Qt
-License:    WTFPL AND BSD-3-Clause
+License:    GPL-3.0-only AND BSD-3-Clause
 URL:        https://nextcloud.com/
 Source0:    %{name}-%{version}.tar.bz2
 
