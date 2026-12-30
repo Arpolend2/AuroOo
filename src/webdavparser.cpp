@@ -62,9 +62,12 @@ QVariantMap WebDavParser::parseResponse(QXmlStreamReader &xml)
                             propstatHasResourceType = true;
                         } else if (namespaceUri == QStringLiteral("DAV:")
                                    && propertyName == QStringLiteral("getcontentlength")) {
+                            const QString value = xml.readElementText().trimmed();
+                            static const QRegularExpression decimal(
+                                QStringLiteral("^[0-9]+$"));
                             bool ok = false;
-                            const qulonglong size =
-                                xml.readElementText().toULongLong(&ok);
+                            const qulonglong size = value.toULongLong(&ok);
+                            ok = ok && decimal.match(value).hasMatch();
                             if (ok)
                                 properties.insert(QStringLiteral("size"),
                                                   QVariant::fromValue(size));

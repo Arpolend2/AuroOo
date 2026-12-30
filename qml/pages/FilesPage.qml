@@ -13,6 +13,7 @@ Page {
     property var navigationHistory: [""]
     property int historyIndex: 0
     property bool updatingNavigation: false
+    readonly property bool showAppBarLabels: width >= Theme.dp(560)
     onActivePathChanged: nextcloudClient.setLastActiveDirectory(activePath)
     Component.onCompleted: nextcloudClient.refreshQuota()
 
@@ -54,39 +55,32 @@ Page {
         navigateToPath(navigationHistory[next])
     }
 
-    function formatSize(bytes) {
-        var units = ["B", "KB", "MB", "GB", "TB"]
-        var size = Number(bytes)
-        var unit = 0
-        while (size >= 1024 && unit < units.length - 1) {
-            size /= 1024
-            unit += 1
-        }
-        return (unit === 0 ? size : size.toFixed(1)) + " " + units[unit]
+    function formatGigabytes(bytes) {
+        return (Number(bytes) / (1024 * 1024 * 1024)).toFixed(1)
     }
 
-    function storageQuotaText() {
+    function storageUsageLabelText() {
+        var quota = nextcloudClient.storageQuota
+        if (quota.used === undefined || !isFinite(Number(quota.used)))
+            return "—"
+        var used = formatGigabytes(quota.used)
+        if (quota.unlimited || quota.total === undefined
+                || !isFinite(Number(quota.total)) || Number(quota.total) <= 0)
+            return qsTr("%1 GB used").arg(used)
+        return qsTr("%1/%2 GB used").arg(used).arg(formatGigabytes(quota.total))
+    }
+
+    function storageUsageContextText() {
         var quota = nextcloudClient.storageQuota
         if (quota.used === undefined)
             return qsTr("Storage information unavailable")
-        if (quota.unlimited) {
-            if (quota.available !== undefined)
-                return qsTr("Storage: %1 used, %2 available (unlimited quota)")
-                        .arg(formatSize(quota.used))
-                        .arg(formatSize(quota.available))
-            return qsTr("Storage: %1 used (unlimited quota)")
-                    .arg(formatSize(quota.used))
-        }
-        return qsTr("Storage: %1 used / %2 total (%3 available)")
-                .arg(formatSize(quota.used))
-                .arg(formatSize(quota.total))
-                .arg(formatSize(quota.available))
+        return storageUsageLabelText()
     }
 
     function syncStatusContext() {
-        var lastSyncText = nextcloudClient.lastSync.length > 0
+        var lastSyncText = nextcloudClient.sharedLastSync.length > 0
                 ? qsTr("Last synced: %1").arg(
-                      Qt.formatDateTime(new Date(nextcloudClient.lastSync),
+                      Qt.formatDateTime(new Date(nextcloudClient.sharedLastSync),
                                         "yyyy-MM-dd hh:mm"))
                 : qsTr("Not synced yet")
         return qsTr("Sync now") + "\n" + lastSyncText
@@ -95,6 +89,38 @@ Page {
     Connections {
         target: nextcloudClient
         onListingRefreshRequested: nextcloudClient.refreshQuota()
+        onSharedReviewReady: {
+            if (!pageStack.currentPage || pageStack.currentPage.objectName !== "syncReviewPage")
+                pageStack.push(Qt.resolvedUrl("SyncReviewPage.qml"), {
+                    "changes": nextcloudClient.sharedSyncChanges,
+                    "attachedToClient": true
+                })
+        }
+    }
+
+    StatusNotification {
+        objectName: "sessionNoticeNotification"
+        hostPage: page
+        summary: qsTr("Session status")
+        text: nextcloudClient.sessionNotice
+    }
+    StatusNotification {
+        objectName: "syncStatusNotification"
+        hostPage: page
+        summary: qsTr("Synchronization")
+        text: nextcloudClient.syncStatus
+    }
+    StatusNotification {
+        objectName: "storageWarningNotification"
+        hostPage: page
+        summary: qsTr("Storage warning")
+        text: nextcloudClient.secureStorageWarning
+    }
+    StatusNotification {
+        objectName: "errorNotification"
+        hostPage: page
+        summary: qsTr("Error")
+        text: nextcloudClient.errorMessage
     }
 
     MouseArea {
@@ -110,86 +136,35 @@ Page {
         }
     }
 
-    Column {
-        id: statusMessages
+    Image {
+        objectName: "appBarBackgroundPattern"
         anchors.top: parent.top
         width: parent.width
-        height: childrenRect.height
-
-        Rectangle {
-            objectName: "sessionNoticeBanner"
-            width: parent.width
-            height: visible ? sessionNoticeLabel.implicitHeight + 2 * Theme.paddingSmall : 0
-            visible: nextcloudClient.sessionNotice.length > 0
-            color: Theme.highlightBackgroundColor
-
-            Label {
-                id: sessionNoticeLabel
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                anchors.verticalCenter: parent.verticalCenter
-                wrapMode: Text.Wrap
-                font.pixelSize: Theme.fontSizeExtraSmall
-                text: nextcloudClient.sessionNotice
-            }
-        }
-
-        Label {
-            id: syncStatusLabel
-            x: Theme.horizontalPageMargin
-            width: parent.width - 2 * Theme.horizontalPageMargin
-            height: visible ? implicitHeight : 0
-            visible: nextcloudClient.syncStatus.length > 0
-            wrapMode: Text.Wrap
-            font.pixelSize: Theme.fontSizeExtraSmall
-            color: Theme.secondaryColor
-            text: nextcloudClient.syncStatus
-        }
-
-        Label {
-            id: storageWarningLabel
-            x: Theme.horizontalPageMargin
-            width: parent.width - 2 * Theme.horizontalPageMargin
-            height: visible ? implicitHeight : 0
-            visible: nextcloudClient.secureStorageWarning.length > 0
-            wrapMode: Text.Wrap
-            font.pixelSize: Theme.fontSizeExtraSmall
-            color: Theme.secondaryColor
-            text: nextcloudClient.secureStorageWarning
-        }
-
-        Label {
-            id: errorLabel
-            x: Theme.horizontalPageMargin
-            width: parent.width - 2 * Theme.horizontalPageMargin
-            height: visible ? implicitHeight : 0
-            visible: nextcloudClient.errorMessage.length > 0
-            wrapMode: Text.Wrap
-            font.pixelSize: Theme.fontSizeExtraSmall
-            color: Theme.errorColor
-            text: nextcloudClient.errorMessage
-        }
+        height: filesAppBar.height
+        fillMode: Image.Tile
+        source: Qt.resolvedUrl("../icons/appbar-pattern.png")
+        opacity: 0.45
     }
 
     AppBar {
         id: filesAppBar
         objectName: "filesAppBar"
-        anchors.top: statusMessages.bottom
+        anchors.top: parent.top
         width: parent.width
-        headerText: page.activePath.length > 0 ? page.activePath : qsTr("Files")
-        maximumHeaderWidth: Theme.dp(180)
 
         AppBarButton {
             id: storageAction
             objectName: "storageAction"
-            preferredWidth: Theme.dp(80)
-            context: page.storageQuotaText()
+            preferredWidth: page.showAppBarLabels ? Theme.dp(160) : Theme.dp(80)
+            context: page.storageUsageContextText()
             Accessible.name: context
 
             readonly property var quota: nextcloudClient.storageQuota
             readonly property bool hasLimit: quota.used !== undefined
+                                             && isFinite(Number(quota.used))
                                              && !quota.unlimited
                                              && quota.total !== undefined
+                                             && isFinite(Number(quota.total))
                                              && Number(quota.total) > 0
             readonly property real fraction: hasLimit
                                              ? Math.max(0, Math.min(1, Number(quota.used) / Number(quota.total)))
@@ -197,25 +172,72 @@ Page {
 
             Column {
                 anchors.centerIn: parent
-                width: Theme.dp(64)
+                width: page.showAppBarLabels ? parent.width - 2 * Theme.paddingSmall : Theme.dp(64)
                 spacing: Theme.paddingSmall
 
-                Label {
-                    objectName: "storageUsageLabel"
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter
                     width: parent.width
-                    horizontalAlignment: Text.AlignHCenter
-                    font.pixelSize: Theme.fontSizeExtraSmall
-                    text: storageAction.hasLimit ? Math.round(storageAction.fraction * 100) + "%"
-                          : storageAction.quota.unlimited ? "∞" : "—"
+                    spacing: Theme.paddingSmall
+
+                    Item {
+                        objectName: "storageDiskIcon"
+                        width: Theme.dp(18)
+                        height: Theme.dp(14)
+                        anchors.verticalCenter: storageUsageLabel.verticalCenter
+
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Theme.dp(2)
+                            color: "transparent"
+                            border.width: Theme.dp(1)
+                            border.color: Theme.primaryColor
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                anchors.leftMargin: Theme.dp(2)
+                                anchors.rightMargin: Theme.dp(2)
+                                anchors.bottomMargin: Theme.dp(3)
+                                height: Theme.dp(1)
+                                color: Theme.primaryColor
+                            }
+
+                            Rectangle {
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.dp(2)
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: Theme.dp(1)
+                                width: Theme.dp(2)
+                                height: width
+                                radius: width / 2
+                                color: Theme.primaryColor
+                            }
+                        }
+                    }
+
+                    Label {
+                        id: storageUsageLabel
+                        objectName: "storageUsageLabel"
+                        width: parent.width - storageDiskIcon.width - parent.spacing
+                        anchors.verticalCenter: parent.verticalCenter
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                        text: page.showAppBarLabels ? page.storageUsageLabelText()
+                              : storageAction.hasLimit ? Math.round(storageAction.fraction * 100) + "%"
+                              : storageAction.quota.unlimited ? "∞" : "—"
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                    }
                 }
 
                 Rectangle {
                     objectName: "storageProgressTrack"
                     width: parent.width
-                    height: Theme.dp(4)
+                    height: visible ? Theme.dp(4) : 0
                     radius: height / 2
                     color: Theme.secondaryColor
-                    visible: storageAction.hasLimit
+                    visible: !page.showAppBarLabels && storageAction.hasLimit
 
                     Rectangle {
                         objectName: "storageProgressFill"
@@ -231,6 +253,8 @@ Page {
         AppBarButton {
             objectName: "reconnectAction"
             context: nextcloudClient.busy ? qsTr("Connecting…") : qsTr("Retry connection")
+            text: page.showAppBarLabels
+                  ? (nextcloudClient.busy ? qsTr("Connecting…") : qsTr("Retry")) : ""
             icon.source: "image://theme/icon-m-refresh"
             visible: !nextcloudClient.onlineReady
             enabled: !nextcloudClient.busy
@@ -239,6 +263,7 @@ Page {
         AppBarButton {
             objectName: "uploadAction"
             context: qsTr("Upload")
+            text: page.showAppBarLabels ? qsTr("Upload") : ""
             icon.source: "image://theme/icon-m-upload"
             enabled: nextcloudClient.onlineReady && !nextcloudClient.fileOperationInProgress
             onClicked: pageStack.push(Qt.resolvedUrl("UploadPicker.qml"),
@@ -247,17 +272,20 @@ Page {
         AppBarButton {
             objectName: "syncNowAction"
             context: page.syncStatusContext()
+            text: page.showAppBarLabels ? qsTr("Sync now") : ""
             icon.source: "image://theme/icon-m-refresh"
             visible: nextcloudClient.onlineReady
             enabled: nextcloudClient.persistentFeaturesAvailable
                      && !nextcloudClient.syncing
                      && !nextcloudClient.backgroundSyncing
                      && !nextcloudClient.fileOperationInProgress
-            onClicked: nextcloudClient.syncNow()
+                     && !nextcloudClient.sharedScanBusy
+            onClicked: nextcloudClient.previewSharedSync()
         }
         AppBarButton {
             objectName: "moreAction"
             context: qsTr("More")
+            text: page.showAppBarLabels ? qsTr("More") : ""
             Accessible.name: context
             icon.source: "image://theme/icon-m-menu"
             onClicked: morePopup.open()

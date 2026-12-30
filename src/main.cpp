@@ -36,8 +36,19 @@ int main(int argc, char *argv[])
     });
 
     dispatcher->onApplicationStarted(
-        [&application, &view, &nextcloudClient]() {
+        [&application, &view, &nextcloudClient, dispatcher]() {
         nextcloudClient.reset(new NextcloudClient);
+        dispatcher->registerIntent(QStringLiteral("OpenURI"),
+            [&nextcloudClient](const QJsonObject &params,
+                               const RuntimeManager::RuntimeDispatcher::HandlerCb &reply) {
+            if (nextcloudClient)
+                nextcloudClient->requestOpenUri(QUrl(params.value(QStringLiteral("uri")).toString(),
+                                                       QUrl::StrictMode));
+            reply(QJsonObject());
+        });
+        const RuntimeManager::Error serviceError = dispatcher->startService();
+        if (serviceError)
+            nextcloudClient->reportIntentServiceError(serviceError.message());
         nextcloudClient->resumeLogin();
         view.reset(Aurora::Application::createView());
         view->rootContext()->setContextProperty(
@@ -45,6 +56,13 @@ int main(int argc, char *argv[])
         view->setSource(Aurora::Application::pathTo(
             QStringLiteral("qml/NextcloudFiles.qml")));
         view->show();
+        const QStringList arguments = QCoreApplication::arguments();
+        if (arguments.size() > 1) {
+            const QString argument = arguments.at(1);
+            nextcloudClient->requestOpenUri(QDir::isAbsolutePath(argument)
+                                             ? QUrl::fromLocalFile(argument)
+                                             : QUrl(argument, QUrl::StrictMode));
+        }
     });
 
     return application->exec();

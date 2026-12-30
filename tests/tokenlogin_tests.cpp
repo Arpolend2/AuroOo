@@ -1,7 +1,9 @@
 #include "nextcloudclient.h"
+#include "sharedsnapshot.h"
 #include "tokenstore.h"
 
 #include <QDesktopServices>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
@@ -33,6 +35,8 @@ public:
             if (m_done)
                 return;
             emit readyRead();
+            if (m_done)
+                return;
             if (status == 200)
                 emit downloadProgress(m_body.size(),
                                       unknownLength ? -1 : (hold ? m_body.size() * 2 : m_body.size()));
@@ -87,6 +91,7 @@ public:
     int revokeStatus = 200;
     int mutationStatus = 204;
     int uploadStatus = 201;
+    int mkdirStatus = 201;
     int quotaStatus = 200;
     QByteArray quotaBody;
     bool foreignPoll = false;
@@ -95,11 +100,16 @@ public:
     QList<QByteArray> authorizations;
     QList<Operation> operations;
     QByteArray listingBody;
+    QHash<QString, QByteArray> listingBodies;
+    QHash<QString, QByteArray> listingBodiesAfterDelete;
+    QHash<QString, int> mutationStatuses;
+    bool hasSuccessfulDelete = false;
     QHash<QString, QByteArray> downloads;
     QSet<QString> heldPaths;
     QSet<QString> unknownLengthPaths;
     QHash<QString, QByteArray> etags;
     QList<QByteArray> conditions;
+    QList<QByteArray> matchConditions;
     QList<QByteArray> customVerbs;
     QList<QByteArray> destinations;
     QList<QByteArray> overwriteHeaders;
@@ -115,6 +125,7 @@ protected:
         authorizations.append(request.rawHeader("Authorization"));
         operations.append(operation);
         conditions.append(request.rawHeader("If-None-Match"));
+        matchConditions.append(request.rawHeader("If-Match"));
         customVerbs.append(request.attribute(QNetworkRequest::CustomVerbAttribute).toByteArray());
         destinations.append(request.rawHeader("Destination"));
         overwriteHeaders.append(request.rawHeader("Overwrite"));
@@ -131,8 +142,12 @@ protected:
             response = uploadStatus;
             if (outgoingData)
                 uploadedBody = outgoingData->readAll();
+        } else if (customVerb == "MKCOL") {
+            response = mkdirStatus;
         } else if (customVerb == "DELETE" || customVerb == "MOVE") {
-            response = mutationStatus;
+            response = mutationStatuses.value(path, mutationStatus);
+            if (customVerb == "DELETE" && (response == 200 || response == 204))
+                hasSuccessfulDelete = true;
         } else if (path.endsWith(QStringLiteral("/index.php/login/v2"))) {
             response = 200;
             body = foreignPoll
@@ -159,7 +174,10 @@ protected:
             }
         } else if (status == 200) {
             response = 207;
-            body = listingBody.isEmpty()
+            body = hasSuccessfulDelete && listingBodiesAfterDelete.contains(path)
+                ? listingBodiesAfterDelete.value(path)
+                : listingBodies.contains(path) ? listingBodies.value(path)
+                : listingBody.isEmpty()
                 ? R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)"
                 : listingBody;
         }
@@ -188,29 +206,11 @@ private:
         client.m_authorizationHeader = "Basic dGVzdA==";
         QVERIFY(client.selectAccount());
         client.m_cacheRoot = cacheRoot;
-        QVERIFY(QDir().mkpath(QDir(cacheRoot).filePath("files")));
+        QVERIFY(QDir().mkpath(cacheRoot));
         QSettings().setValue(client.accountSetting("offline/pins"),
                              QVariantMap{{QStringLiteral("folder"), true}});
         client.setPersistentFeaturesAvailable(true);
         client.setAuthenticated(true);
-    }
-
-    void saveCachedFile(NextcloudClient &client, const QString &path,
-                        const QByteArray &contents)
-    {
-        const QString target = client.cachePath(path, QFileInfo(path).fileName());
-        QFile file(target);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        QCOMPARE(file.write(contents), qint64(contents.size()));
-        file.close();
-        NextcloudClient::SyncItem item;
-        item.path = path;
-        item.name = QFileInfo(path).fileName();
-        item.etag = QStringLiteral("old");
-        item.size = contents.size();
-        item.isDirectory = false;
-        client.updateManifestEntry(item, target, client.fileHash(target));
-        QVERIFY(client.saveManifest());
     }
 
 private slots:
@@ -227,6 +227,1829 @@ private slots:
     {
         QCoreApplication::setOrganizationName(QStringLiteral("NextcloudFilesTests"));
         QCoreApplication::setApplicationName(QStringLiteral("TokenLoginTests"));
+    }
+
+    void sharedScanBuildsPreviewWithoutWriting()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().size(), 1);
+        const QVariantMap change = client.sharedSyncChanges().first().toMap();
+        QCOMPARE(change.value(QStringLiteral("path")).toString(), QStringLiteral("new.txt"));
+        QCOMPARE(change.value(QStringLiteral("action")).toString(),
+                 QStringLiteral("create-placeholder"));
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
+    }
+
+    void confirmedSharedAdditionCreatesPlaceholder()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
+        client.confirmSharedSync();
+        const QString placeholder = QDir(client.m_sharedRoot).filePath(QStringLiteral("new.txt.aurooo"));
+        QTRY_VERIFY(QFileInfo::exists(placeholder));
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        SharedState::State state;
+        QString error;
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("new.txt")).etag, QByteArray("\"v1\""));
+        QVERIFY(!state.files.value(QStringLiteral("new.txt")).materialized);
+
+        QFile marker(placeholder);
+        QVERIFY(marker.open(QIODevice::ReadOnly));
+        const QByteArray originalMarker = marker.readAll();
+        marker.close();
+        network.listingBody.replace("\"v1\"", "\"v2\"");
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 2);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("update-placeholder"));
+        client.confirmSharedSync();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("new.txt")).etag, QByteArray("\"v2\""));
+        QVERIFY(marker.open(QIODevice::ReadOnly));
+        QCOMPARE(marker.readAll(), originalMarker);
+    }
+
+    void legacyCacheCleanupPreservesAccountData()
+    {
+        QTemporaryDir root;
+        NextcloudClient client;
+        client.m_cacheRoot = root.path();
+        client.m_accountId = QStringLiteral("cleanup-test");
+        const QVariantMap pins{{QStringLiteral("keep.txt"), false}};
+        QSettings().setValue(client.accountSetting("offline/pins"), pins);
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("files"))));
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("opened"))));
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("shared-recovery"))));
+        const QStringList paths = {
+            QStringLiteral("files/old.txt"), QStringLiteral("opened/old.txt"),
+            QStringLiteral("manifest.json"), QStringLiteral("opened.json"),
+            QStringLiteral("shared-state.json"), QStringLiteral("directories.json"),
+            QStringLiteral("shared-recovery/saved.txt")
+        };
+        for (const QString &path : paths) {
+            QFile file(QDir(root.path()).filePath(path));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write("data"), qint64(4));
+        }
+        QString error;
+        QVERIFY2(client.purgeLegacyFileCache(&error), qPrintable(error));
+        for (int i = 0; i < paths.size(); ++i)
+            QCOMPARE(QFileInfo::exists(QDir(root.path()).filePath(paths.at(i))), i >= 4);
+        QCOMPARE(QSettings().value(client.accountSetting("offline/pins")).toMap(), pins);
+        QVERIFY2(client.purgeLegacyFileCache(&error), qPrintable(error));
+    }
+
+    void legacyCacheCleanupRefusesSymlinkDirectory()
+    {
+        QTemporaryDir root;
+        QTemporaryDir outside;
+        NextcloudClient client;
+        client.m_cacheRoot = root.path();
+        QFile external(QDir(outside.path()).filePath(QStringLiteral("keep.txt")));
+        QVERIFY(external.open(QIODevice::WriteOnly));
+        external.close();
+        QVERIFY(QFile::link(outside.path(), QDir(root.path()).filePath(QStringLiteral("files"))));
+        QString error;
+        QVERIFY(!client.purgeLegacyFileCache(&error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(QFileInfo::exists(external.fileName()));
+    }
+
+    void openingNewFileUsesSharedFolder()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt");
+        network.downloads.insert(url, QByteArray("content"));
+        network.etags.insert(url, QByteArray("\"v1\""));
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
+        client.openFile(QStringLiteral("file.txt"), QStringLiteral("file.txt"));
+        QTRY_COMPARE(review.count(), 1);
+        QVERIFY(opened.isEmpty());
+        client.confirmSharedSync();
+        QTRY_COMPARE(opened.size(), 1);
+        QCOMPARE(opened.first().toLocalFile(), QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QFile result(opened.first().toLocalFile());
+        QVERIFY(result.open(QIODevice::ReadOnly));
+        QCOMPARE(result.readAll(), QByteArray("content"));
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+    }
+
+    void opensPreviouslyDownloadedSharedFileOffline()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("edited offline"), qint64(14));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("earlier", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        client.setRestoreOffline(true);
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
+        client.openFile(QStringLiteral("file.txt"), QStringLiteral("file.txt"));
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.first().toLocalFile(), local.fileName());
+        QVERIFY(network.urls.isEmpty());
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+    }
+
+    void pinnedFileMaterializesInSharedFolder_data()
+    {
+        QTest::addColumn<bool>("hasPlaceholder");
+        QTest::newRow("new pinned file") << false;
+        QTest::newRow("existing placeholder") << true;
+    }
+
+    void pinnedFileMaterializesInSharedFolder()
+    {
+        QFETCH(bool, hasPlaceholder);
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt");
+        network.downloads.insert(url, QByteArray("content"));
+        network.etags.insert(url, QByteArray("\"v1\""));
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QSettings().setValue(client.accountSetting("offline/pins"),
+                             QVariantMap{{QStringLiteral("file.txt"), false}});
+        QSettings().setValue(client.accountSetting("offline/pinsDirty"), true);
+        QSettings().setValue(client.accountSetting("offline/pinRevision"), 1);
+        SharedState::State state;
+        QString error;
+        if (hasPlaceholder) {
+            SyncPlanner::Baseline baseline;
+            baseline.etag = "\"v1\"";
+            QVERIFY(SharedSnapshot::createPlaceholder(client.m_sharedRoot, client.m_accountId,
+                    QStringLiteral("file.txt"), client.m_cacheRoot, &baseline.hash, &error));
+            state.files.insert(QStringLiteral("file.txt"), baseline);
+        }
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 hasPlaceholder ? QStringLiteral("download") : QStringLiteral("download-pinned"));
+        QVERIFY(network.downloads.contains(url));
+        QVERIFY(!network.operations.contains(QNetworkAccessManager::GetOperation));
+        network.heldPaths.insert(url);
+        client.confirmSharedSync();
+        QTRY_VERIFY(network.heldReplies.contains(url));
+        QVERIFY(client.syncing());
+        network.heldReplies.value(url)->complete();
+        QTRY_COMPARE(applied.count(), 1);
+        QVERIFY(!client.syncing());
+        QFile result(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(result.open(QIODevice::ReadOnly));
+        QCOMPARE(result.readAll(), QByteArray("content"));
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(state.files.value(QStringLiteral("file.txt")).materialized);
+        QVERIFY(client.offlineListSynced());
+        QVERIFY(!QSettings().value(client.accountSetting("offline/pinsDirty")).toBool());
+    }
+
+    void pinChangesAfterReviewRequireAnotherReview()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QSettings().setValue(client.accountSetting("offline/pins"),
+                             QVariantMap{{QStringLiteral("file.txt"), false}});
+        QSettings().setValue(client.accountSetting("offline/pinRevision"), 1);
+        QSettings().setValue(client.accountSetting("offline/pinsDirty"), true);
+        client.confirmSharedSync();
+        QTRY_COMPARE(review.count(), 2);
+        QVERIFY(!client.m_sharedApplyPending);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("download-pinned"));
+        QVERIFY(!client.offlineListSynced());
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
+    }
+
+    void pinnedFolderDownloadsFutureChildrenAfterReview()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        const QString rootUrl = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
+        const QString folderUrl = rootUrl + QStringLiteral("folder/");
+        network.listingBodies.insert(rootUrl,
+            R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)");
+        const QByteArray folderSelf = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>)";
+        const QByteArray first = R"(<d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/first.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"first"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>)";
+        const QByteArray second = R"(<d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/second.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"second"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>)";
+        network.listingBodies.insert(folderUrl, folderSelf + first + "</d:multistatus>");
+        network.downloads.insert(folderUrl + QStringLiteral("first.txt"), "one");
+        network.downloads.insert(folderUrl + QStringLiteral("second.txt"), "two");
+        network.etags.insert(folderUrl + QStringLiteral("first.txt"), "\"first\"");
+        network.etags.insert(folderUrl + QStringLiteral("second.txt"), "\"second\"");
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QFile firstFile(QDir(client.m_sharedRoot).filePath(QStringLiteral("folder/first.txt")));
+        QVERIFY(firstFile.open(QIODevice::ReadOnly));
+        QCOMPARE(firstFile.readAll(), QByteArray("one"));
+        network.listingBodies[folderUrl] = folderSelf + first + second + "</d:multistatus>";
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 2);
+        QVERIFY(!QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("folder/second.txt"))));
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 2);
+        QFile secondFile(QDir(client.m_sharedRoot).filePath(QStringLiteral("folder/second.txt")));
+        QVERIFY(secondFile.open(QIODevice::ReadOnly));
+        QCOMPARE(secondFile.readAll(), QByteArray("two"));
+    }
+
+    void pinChangeWithoutFileChangesFinishesReconciliation()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSettings().setValue(client.accountSetting("offline/pins"), QVariantMap());
+        QSettings().setValue(client.accountSetting("offline/pinsDirty"), true);
+        QSignalSpy scan(&client, &NextcloudClient::sharedScanChanged);
+        client.previewSharedSync();
+        QTRY_VERIFY(!client.m_sharedScanBusy);
+        QVERIFY(scan.count() > 0);
+        QVERIFY(client.offlineListSynced());
+        QVERIFY(!QSettings().value(client.accountSetting("offline/pinsDirty")).toBool());
+    }
+
+    void unpinningKeepsSharedFile()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("content"), qint64(7));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("content", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QSettings().setValue(client.accountSetting("offline/pins"),
+                             QVariantMap{{QStringLiteral("file.txt"), false}});
+        client.togglePin(QStringLiteral("file.txt"), false);
+        client.m_pinReconcileTimer.stop();
+        QVERIFY(!client.isPinned(QStringLiteral("file.txt")));
+        client.previewSharedSync();
+        QTRY_VERIFY(!client.m_sharedScanBusy);
+        QVERIFY(client.offlineListSynced());
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), QByteArray("content"));
+    }
+
+    void changedPlaceholderIsNotAdoptedAfterReview_data()
+    {
+        QTest::addColumn<bool>("remove");
+        QTest::newRow("removed") << true;
+        QTest::newRow("modified") << false;
+    }
+
+    void changedPlaceholderIsNotAdoptedAfterReview()
+    {
+        QFETCH(bool, remove);
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SyncPlanner::Baseline baseline;
+        baseline.etag = "\"v1\"";
+        QString error;
+        const QString path = QStringLiteral("file.txt");
+        QVERIFY(SharedSnapshot::createPlaceholder(client.m_sharedRoot, client.m_accountId,
+                                                  path, client.m_cacheRoot, &baseline.hash, &error));
+        client.m_sharedBase.files.insert(path, baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QVERIFY(SharedState::save(statePath, client.m_accountId, client.m_sharedBase, &error));
+        client.m_sharedPlan.append(SyncPlanner::Change{
+            path, SyncPlanner::UpdatePlaceholder, QByteArray("\"v2\""), baseline.hash});
+        QFile marker(QDir(client.m_sharedRoot).filePath(path + QStringLiteral(".aurooo")));
+        if (remove) {
+            QVERIFY(marker.remove());
+        } else {
+            QVERIFY(marker.open(QIODevice::WriteOnly | QIODevice::Append));
+            QCOMPARE(marker.write("changed"), qint64(7));
+            marker.close();
+        }
+        client.m_sharedApplyPending = true;
+        client.applyReviewedSharedSync();
+        QVERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!client.errorMessage().isEmpty());
+        SharedState::State state;
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(path).etag, QByteArray("\"v1\""));
+        QCOMPARE(state.files.value(path).hash, baseline.hash);
+    }
+
+    void interruptedPlaceholderCreationCanBeAdopted()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QByteArray hash;
+        QString error;
+        QVERIFY(SharedSnapshot::createPlaceholder(client.m_sharedRoot, client.m_accountId,
+                                                   QStringLiteral("file.txt"), client.m_cacheRoot, &hash, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("adopt-placeholder"));
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        SharedState::State state;
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).hash, hash);
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).etag, QByteArray("\"v1\""));
+    }
+
+    void changedSharedReviewRequiresNewConfirmation()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        network.listingBody.replace("\"v1\"", "\"v2\"");
+        client.confirmSharedSync();
+        QTRY_COMPARE(review.count(), 2);
+        QVERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
+    }
+
+    void confirmedLocalFoldersAreCreatedConditionallyOnServer()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(QDir(client.m_sharedRoot).filePath(QStringLiteral("folder/child"))));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QList<QUrl> created;
+        for (int i = 0; i < network.customVerbs.size(); ++i) {
+            if (network.customVerbs.at(i) == "MKCOL") {
+                QCOMPARE(network.conditions.at(i), QByteArray("*"));
+                created.append(network.urls.at(i));
+            }
+        }
+        QCOMPARE(created.size(), 2);
+        QVERIFY(created.at(0).path().endsWith(QStringLiteral("/folder/")));
+        QVERIFY(created.at(1).path().endsWith(QStringLiteral("/folder/child/")));
+        SharedState::State state;
+        QString error;
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(state.directories.contains(QStringLiteral("folder")));
+        QVERIFY(state.directories.contains(QStringLiteral("folder/child")));
+    }
+
+    void remoteFolderCreationFailureDoesNotRemoveLocalFolder()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.mkdirStatus = 412;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        const QString folder = QDir(client.m_sharedRoot).filePath(QStringLiteral("folder"));
+        QVERIFY(QDir().mkpath(folder));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QCOMPARE(applied.count(), 0);
+        QVERIFY(client.errorMessage().contains(QStringLiteral("412")));
+        QVERIFY(QFileInfo(folder).isDir());
+    }
+
+    void confirmedNewLocalFileUploadsConditionally()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        const QString remotePath = QStringLiteral("/nextcloud/remote.php/dav/files/alice/new.txt");
+        network.etags.insert(remotePath, "\"new-version\"");
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("new.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("my content"), qint64(10));
+        local.close();
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("upload"));
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        const int upload = network.operations.lastIndexOf(QNetworkAccessManager::PutOperation);
+        QVERIFY(upload >= 0);
+        QCOMPARE(network.conditions.at(upload), QByteArray("*"));
+        QVERIFY(network.matchConditions.at(upload).isEmpty());
+        QCOMPARE(network.uploadedBody, QByteArray("my content"));
+        SharedState::State state;
+        QString error;
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(state.files.value(QStringLiteral("new.txt")).materialized);
+        QCOMPARE(state.files.value(QStringLiteral("new.txt")).etag, QByteArray("\"new-version\""));
+    }
+
+    void uploadWithoutVersionLeavesLocalFileAndReportsConflict()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("new.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("my content"), qint64(10));
+        local.close();
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QCOMPARE(applied.count(), 0);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), QByteArray("my content"));
+        QVERIFY(!QFileInfo::exists(QDir(client.m_cacheRoot).filePath(
+            QStringLiteral("shared-state.json"))));
+    }
+
+    void confirmedChangedFileUploadsWithItsReviewedVersion()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        const QString remotePath = QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt");
+        network.etags.insert(remotePath, "\"v2\"");
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("new"), qint64(3));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        const int upload = network.operations.lastIndexOf(QNetworkAccessManager::PutOperation);
+        QVERIFY(upload >= 0);
+        QCOMPARE(network.matchConditions.at(upload), QByteArray("\"v1\""));
+        QVERIFY(network.conditions.at(upload).isEmpty());
+        QCOMPARE(network.uploadedBody, QByteArray("new"));
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).etag, QByteArray("\"v2\""));
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).hash,
+                 QCryptographicHash::hash("new", QCryptographicHash::Sha256).toHex());
+    }
+
+    void changedLocalFileIsNotUploadedAfterReview()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("new.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("original"), qint64(8));
+        local.close();
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        const QString rootPath = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
+        network.heldPaths.insert(rootPath);
+        client.confirmSharedSync();
+        QVERIFY(network.heldReplies.contains(rootPath));
+        QVERIFY(local.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(local.write("changed"), qint64(7));
+        local.close();
+        network.heldReplies.value(rootPath)->complete();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!network.operations.contains(QNetworkAccessManager::PutOperation));
+        QVERIFY(!client.errorMessage().isEmpty());
+    }
+
+    void previewCannotInterruptAnApplyingUpload()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        const QString path = QStringLiteral("/nextcloud/remote.php/dav/files/alice/new.txt");
+        network.etags.insert(path, "\"v1\"");
+        network.heldPaths.insert(path);
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("new.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("contents"), qint64(8));
+        local.close();
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_VERIFY(network.heldReplies.contains(path));
+        QVERIFY(client.m_sharedApplyPending);
+        client.previewSharedSync();
+        QVERIFY(client.m_sharedApplyPending);
+        QVERIFY(client.m_sharedApplyLock);
+        network.heldReplies.value(path)->complete();
+        QTRY_COMPARE(applied.count(), 1);
+        QVERIFY(!client.m_sharedApplyPending);
+        QVERIFY(client.errorMessage().isEmpty());
+    }
+
+    void confirmedMissingLocalFileDeletesOnlyReviewedRemoteVersion_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::newRow("accepted") << 204;
+        QTest::newRow("precondition failed") << 412;
+    }
+
+    void confirmedMissingRemoteFileMovesLocalCopyToRecovery()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("old"), qint64(3));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY2(SharedState::save(statePath, client.m_accountId, state, &error), qPrintable(error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("delete-local"));
+        QVERIFY(local.exists());
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QVERIFY(!local.exists());
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(!state.files.contains(QStringLiteral("file.txt")));
+        const QDir recovery(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery")));
+        const QStringList backups = recovery.entryList(QDir::Files | QDir::NoDotAndDotDot);
+        QCOMPARE(backups.size(), 1);
+        QFile saved(recovery.filePath(backups.first()));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), QByteArray("old"));
+        QVERIFY(!QFileInfo::exists(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-removal.json"))));
+    }
+
+    void confirmedRemoteModificationPreservesOldCopy_data()
+    {
+        QTest::addColumn<QByteArray>("replyTag");
+        QTest::newRow("reviewed version") << QByteArray("\"v2\"");
+        QTest::newRow("different version") << QByteArray("\"v3\"");
+    }
+
+    void confirmedRemoteModificationPreservesOldCopy()
+    {
+        QFETCH(QByteArray, replyTag);
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt");
+        network.downloads.insert(url, QByteArray("new"));
+        network.etags.insert(url, replyTag);
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("old"), qint64(3));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("download"));
+        client.confirmSharedSync();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        const bool succeeded = replyTag == "\"v2\"";
+        QCOMPARE(applied.count(), succeeded ? 1 : 0);
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), succeeded ? QByteArray("new") : QByteArray("old"));
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).etag,
+                 succeeded ? QByteArray("\"v2\"") : QByteArray("\"v1\""));
+        const int request = network.operations.lastIndexOf(QNetworkAccessManager::GetOperation);
+        QVERIFY(request >= 0);
+        QCOMPARE(network.matchConditions.at(request), QByteArray("\"v2\""));
+        if (succeeded) {
+            const QDir recovery(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery")));
+            const QStringList backups = recovery.entryList(QDir::Files | QDir::NoDotAndDotDot);
+            QCOMPARE(backups.size(), 1);
+            QFile old(recovery.filePath(backups.first()));
+            QVERIFY(old.open(QIODevice::ReadOnly));
+            QCOMPARE(old.readAll(), QByteArray("old"));
+        }
+    }
+
+    void openingPlaceholderFetchesOnlySmallVerifiedNeighbors()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/selected.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"selected"</d:getetag><d:getcontentlength>6000000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/small.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"small"</d:getetag><d:getcontentlength>5</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/large.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"large"</d:getetag><d:getcontentlength>5242881</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/unknown.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"unknown"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SharedState::State state;
+        QString error;
+        for (const QString &name : {QStringLiteral("selected"), QStringLiteral("small"),
+                                    QStringLiteral("large"), QStringLiteral("unknown")}) {
+            const QString path = name + QStringLiteral(".txt");
+            SyncPlanner::Baseline baseline;
+            baseline.etag = QByteArray("\"") + name.toUtf8() + '"';
+            QVERIFY2(SharedSnapshot::createPlaceholder(client.m_sharedRoot, client.m_accountId,
+                                                        path, client.m_cacheRoot, &baseline.hash, &error), qPrintable(error));
+            state.files.insert(path, baseline);
+            const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/") + path;
+            network.etags.insert(url, baseline.etag);
+            network.downloads.insert(url, name.toUtf8());
+        }
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
+        client.requestOpenUri(QUrl::fromLocalFile(QDir(client.m_sharedRoot).filePath(
+                                  QStringLiteral("selected.txt.aurooo"))));
+        QTRY_COMPARE(opened.size(), 1);
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QCOMPARE(opened.first().toLocalFile(),
+                 QDir(client.m_sharedRoot).filePath(QStringLiteral("selected.txt")));
+        QVERIFY(QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("small.txt"))));
+        QVERIFY(QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("large.txt.aurooo"))));
+        QVERIFY(QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("unknown.txt.aurooo"))));
+        QVERIFY2(client.errorMessage().isEmpty(), qPrintable(client.errorMessage()));
+        QCOMPARE(SharedState::load(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(state.files.value(QStringLiteral("selected.txt")).materialized);
+        QVERIFY(state.files.value(QStringLiteral("small.txt")).materialized);
+        QVERIFY(!state.files.value(QStringLiteral("large.txt")).materialized);
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+    }
+
+    void oversizedNeighborIsNotPublished()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/selected.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"selected"</d:getetag><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/neighbor.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"neighbor"</d:getetag><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SharedState::State state;
+        QString error;
+        for (const QString &name : {QStringLiteral("selected"), QStringLiteral("neighbor")}) {
+            const QString path = name + QStringLiteral(".txt");
+            SyncPlanner::Baseline baseline;
+            baseline.etag = QByteArray("\"") + name.toUtf8() + '"';
+            QVERIFY(SharedSnapshot::createPlaceholder(client.m_sharedRoot, client.m_accountId,
+                                                       path, client.m_cacheRoot, &baseline.hash, &error));
+            state.files.insert(path, baseline);
+            const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/") + path;
+            network.etags.insert(url, baseline.etag);
+            network.downloads.insert(url, name == QStringLiteral("neighbor")
+                                     ? QByteArray(5 * 1024 * 1024 + 1, 'x') : QByteArray("x"));
+        }
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
+        client.requestOpenUri(QUrl::fromLocalFile(QDir(client.m_sharedRoot).filePath(
+                                  QStringLiteral("selected.txt.aurooo"))));
+        QTRY_COMPARE(opened.size(), 1);
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("neighbor.txt.aurooo"))));
+        QVERIFY(!QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("neighbor.txt"))));
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+    }
+
+    void placeholderFromAnotherAccountIsRejectedBeforeNetworkAccess()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QByteArray hash;
+        QString error;
+        QVERIFY(SharedSnapshot::createPlaceholder(client.m_sharedRoot, QStringLiteral("other-account"),
+                                                   QStringLiteral("file.txt"), client.m_cacheRoot, &hash, &error));
+        const int requestCount = network.urls.size();
+        client.requestOpenUri(QUrl::fromLocalFile(QDir(client.m_sharedRoot).filePath(
+                                  QStringLiteral("file.txt.aurooo"))));
+        QVERIFY(!client.errorMessage().isEmpty());
+        QCOMPARE(network.urls.size(), requestCount);
+        QVERIFY(QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt.aurooo"))));
+    }
+
+    void confirmedMissingOnBothSidesClearsOnlyStaleRecord()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("remove-missing-record"));
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(!state.files.contains(QStringLiteral("file.txt")));
+        QVERIFY(!network.customVerbs.contains("DELETE"));
+    }
+
+    void confirmedDeletionConflictPreservesChangedCopy_data()
+    {
+        QTest::addColumn<bool>("remoteChanged");
+        QTest::newRow("remote changed") << true;
+        QTest::newRow("local changed") << false;
+    }
+
+    void confirmedDeletionConflictPreservesChangedCopy()
+    {
+        QFETCH(bool, remoteChanged);
+        QTemporaryDir root;
+        MockNetwork network;
+        if (remoteChanged) {
+            network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+            network.listingBody.replace("</d:multistatus>",
+                R"(<d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)");
+        } else {
+            network.etags.insert(QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt"), "\"v2\"");
+        }
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        if (!remoteChanged) {
+            QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+            QVERIFY(local.open(QIODevice::WriteOnly));
+            QCOMPARE(local.write("new"), qint64(3));
+        }
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 remoteChanged ? QStringLiteral("restore-remote-conflict")
+                               : QStringLiteral("restore-local-conflict"));
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).etag, QByteArray("\"v2\""));
+        if (remoteChanged) {
+            QVERIFY(QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt.aurooo"))));
+        } else {
+            const int request = network.operations.lastIndexOf(QNetworkAccessManager::PutOperation);
+            QVERIFY(request >= 0);
+            QCOMPARE(network.conditions.at(request), QByteArray("*"));
+            QCOMPARE(network.uploadedBody, QByteArray("new"));
+        }
+    }
+
+    void confirmedSimultaneousEditsKeepBothVersions_data()
+    {
+        QTest::addColumn<bool>("hadBaseline");
+        QTest::addColumn<bool>("materializedBase");
+        QTest::newRow("both changed") << true << true;
+        QTest::newRow("independently created") << false << true;
+        QTest::newRow("placeholder replaced by local file") << true << false;
+    }
+
+    void confirmedSimultaneousEditsKeepBothVersions()
+    {
+        QFETCH(bool, hadBaseline);
+        QFETCH(bool, materializedBase);
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt");
+        network.downloads.insert(url, QByteArray("server"));
+        network.etags.insert(url, QByteArray("\"v2\""));
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("local"), qint64(5));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = materializedBase;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        if (hadBaseline)
+            state.files.insert(QStringLiteral("file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("preserve-both-conflict"));
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), QByteArray("server"));
+        const QByteArray hash = QCryptographicHash::hash("local", QCryptographicHash::Sha256).toHex();
+        const QString copyPath = QStringLiteral("file.txt.conflict-")
+            + QString::fromLatin1(hash.left(12)) + QStringLiteral(".txt");
+        QFile copy(QDir(client.m_sharedRoot).filePath(copyPath));
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), QByteArray("local"));
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.value(QStringLiteral("file.txt")).etag, QByteArray("\"v2\""));
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 2);
+        QCOMPARE(client.sharedSyncChanges().size(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("path")).toString(),
+                 copyPath);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("upload"));
+    }
+
+    void conflictCopyCollisionNeverOverwritesUserFile()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/file.txt");
+        network.downloads.insert(url, QByteArray("server"));
+        network.etags.insert(url, QByteArray("\"v2\""));
+        network.heldPaths.insert(url);
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("local"), qint64(5));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_VERIFY(network.heldReplies.contains(url));
+        const QByteArray hash = QCryptographicHash::hash("local", QCryptographicHash::Sha256).toHex();
+        QFile collision(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt.conflict-")
+                        + QString::fromLatin1(hash.left(12)) + QStringLiteral(".txt")));
+        QVERIFY(collision.open(QIODevice::WriteOnly));
+        QCOMPARE(collision.write("mine"), qint64(4));
+        collision.close();
+        network.heldReplies.value(url)->complete();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), QByteArray("local"));
+        QVERIFY(collision.open(QIODevice::ReadOnly));
+        QCOMPARE(collision.readAll(), QByteArray("mine"));
+    }
+
+    void confirmedMissingRemotePlaceholderIsPreserved()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SyncPlanner::Baseline baseline;
+        baseline.etag = "\"v1\"";
+        QString error;
+        QVERIFY2(SharedSnapshot::createPlaceholder(client.m_sharedRoot, client.m_accountId,
+                    QStringLiteral("file.txt"), client.m_cacheRoot, &baseline.hash, &error), qPrintable(error));
+        SharedState::State state;
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        const QString placeholder = QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt.aurooo"));
+        QFile before(placeholder);
+        QVERIFY(before.open(QIODevice::ReadOnly));
+        const QByteArray original = before.readAll();
+        before.close();
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QVERIFY(!QFileInfo::exists(placeholder));
+        const QDir recovery(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery")));
+        const QStringList backups = recovery.entryList(QDir::Files | QDir::NoDotAndDotDot);
+        QCOMPARE(backups.size(), 1);
+        QFile saved(recovery.filePath(backups.first()));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), original);
+    }
+
+    void confirmedRemoteFolderDeletionRemovesOnlyEmptyLocalFolders()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(QDir(client.m_sharedRoot).filePath(QStringLiteral("a/b"))));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("a/b/file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("old"), qint64(3));
+        local.close();
+        SharedState::State state;
+        state.directories.insert(QStringLiteral("a"));
+        state.directories.insert(QStringLiteral("a/b"));
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("a/b/file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        client.confirmSharedSync();
+        QTRY_COMPARE(applied.count(), 1);
+        QVERIFY(!QFileInfo::exists(QDir(client.m_sharedRoot).filePath(QStringLiteral("a"))));
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(state.files.isEmpty());
+        QVERIFY(state.directories.isEmpty());
+    }
+
+    void confirmedLocalFolderDeletion_data()
+    {
+        QTest::addColumn<bool>("newChild");
+        QTest::addColumn<int>("folderStatus");
+        QTest::addColumn<bool>("strongEtag");
+        QTest::newRow("reviewed files and empty folder") << false << 204 << true;
+        QTest::newRow("new child after file deletion") << true << 204 << true;
+        QTest::newRow("folder changed before deletion") << false << 412 << true;
+        QTest::newRow("folder without strong version") << false << 204 << false;
+    }
+
+    void confirmedLocalFolderDeletion()
+    {
+        QFETCH(bool, newChild);
+        QFETCH(int, folderStatus);
+        QFETCH(bool, strongEtag);
+        QTemporaryDir root;
+        MockNetwork network;
+        const QString rootUrl = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
+        const QString folderUrl = rootUrl + QStringLiteral("folder/");
+        const QString fileUrl = folderUrl + QStringLiteral("file.txt");
+        network.listingBodies.insert(rootUrl,
+            R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"folder-v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)");
+        const QByteArray self = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"folder-v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>)";
+        const QByteArray file = R"(<d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"file-v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>)";
+        const QByteArray added = R"(<d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"new"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>)";
+        network.listingBodies.insert(folderUrl, self + file + "</d:multistatus>");
+        QByteArray after = self;
+        after.replace("\"folder-v1\"", strongEtag ? "\"folder-v2\"" : "W/\"folder-v2\"");
+        network.listingBodiesAfterDelete.insert(folderUrl,
+            after + (newChild ? added : QByteArray()) + "</d:multistatus>");
+        network.mutationStatuses.insert(folderUrl, folderStatus);
+
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SharedState::State state;
+        state.directories.insert(QStringLiteral("folder"));
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"file-v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("folder/file.txt"), baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QVERIFY(!network.customVerbs.contains("DELETE"));
+        client.confirmSharedSync();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        const int fileDelete = network.urls.indexOf(QUrl(QStringLiteral("https://cloud.example.test") + fileUrl));
+        QVERIFY(fileDelete >= 0);
+        QCOMPARE(network.customVerbs.at(fileDelete), QByteArray("DELETE"));
+        QCOMPARE(network.matchConditions.at(fileDelete), QByteArray("\"file-v1\""));
+        int folderDelete = -1;
+        for (int i = 0; i < network.urls.size(); ++i) {
+            if (network.urls.at(i).path() == folderUrl && network.customVerbs.at(i) == "DELETE")
+                folderDelete = i;
+        }
+        const bool succeeded = !newChild && folderStatus == 204;
+        QCOMPARE(applied.count(), succeeded ? 1 : 0);
+        QCOMPARE(folderDelete >= 0, !newChild);
+        if (folderDelete >= 0) {
+            QVERIFY(folderDelete > fileDelete);
+            QCOMPARE(network.matchConditions.at(folderDelete),
+                     strongEtag ? QByteArray("\"folder-v2\"") : QByteArray());
+        }
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(!state.files.contains(QStringLiteral("folder/file.txt")));
+        QCOMPARE(state.directories.contains(QStringLiteral("folder")), !succeeded);
+        if (!succeeded)
+            QVERIFY(!client.errorMessage().isEmpty());
+    }
+
+    void nestedServerFoldersAreDeletedFromLeaves()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        const QString rootUrl = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
+        const QString parentUrl = rootUrl + QStringLiteral("a/");
+        const QString childUrl = parentUrl + QStringLiteral("b/");
+        const QByteArray start = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>)";
+        const QByteArray end = R"(</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        network.listingBodies.insert(childUrl, start + childUrl.toUtf8() + end);
+        network.listingBodiesAfterDelete.insert(parentUrl, start + parentUrl.toUtf8() + end);
+        client.m_sharedBase.directories.insert(QStringLiteral("a"));
+        client.m_sharedBase.directories.insert(QStringLiteral("a/b"));
+        QString error;
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QVERIFY(SharedState::save(statePath, client.m_accountId, client.m_sharedBase, &error));
+        client.m_sharedRemoteDirectoryDeleteQueue.enqueue(
+            SyncPlanner::Change{QStringLiteral("a/b"), SyncPlanner::DeleteRemoteDirectory, "\"v1\"", {}});
+        client.m_sharedRemoteDirectoryDeleteQueue.enqueue(
+            SyncPlanner::Change{QStringLiteral("a"), SyncPlanner::DeleteRemoteDirectory, "\"v1\"", {}});
+        client.m_sharedApplyPending = true;
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.applyNextSharedRemoteDirectoryDelete();
+        QTRY_COMPARE(applied.count(), 1);
+        QStringList deleted;
+        for (int i = 0; i < network.urls.size(); ++i) {
+            if (network.customVerbs.at(i) == "DELETE")
+                deleted.append(network.urls.at(i).path());
+        }
+        QCOMPARE(deleted, QStringList({childUrl, parentUrl}));
+        SharedState::State state;
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QVERIFY(state.directories.isEmpty());
+    }
+
+    void recreatedFilePreventsLocalFolderDeletion()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(QDir(client.m_sharedRoot).filePath(QStringLiteral("folder"))));
+        SharedState::State state;
+        state.directories.insert(QStringLiteral("folder"));
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        const QString url = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
+        network.heldPaths.insert(url);
+        client.confirmSharedSync();
+        QVERIFY(network.heldReplies.contains(url));
+        QFile created(QDir(client.m_sharedRoot).filePath(QStringLiteral("folder/new.txt")));
+        QVERIFY(created.open(QIODevice::WriteOnly));
+        QCOMPARE(created.write("new"), qint64(3));
+        created.close();
+        network.heldReplies.value(url)->complete();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(created.open(QIODevice::ReadOnly));
+        QCOMPARE(created.readAll(), QByteArray("new"));
+    }
+
+    void interruptedSharedRemovalRecoversWithoutDiscardingData_data()
+    {
+        QTest::addColumn<bool>("moved");
+        QTest::addColumn<bool>("committed");
+        QTest::newRow("before move") << false << false;
+        QTest::newRow("after move") << true << false;
+        QTest::newRow("after state update") << true << true;
+    }
+
+    void interruptedSharedRemovalRecoversWithoutDiscardingData()
+    {
+        QFETCH(bool, moved);
+        QFETCH(bool, committed);
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        const QString recovery = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QVERIFY(QDir().mkpath(recovery));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("old"), qint64(3));
+        local.close();
+        SharedState::PendingRemoval pending;
+        pending.path = QStringLiteral("file.txt");
+        pending.backupName = QStringLiteral("saved");
+        pending.baseline.materialized = true;
+        pending.baseline.etag = "\"v1\"";
+        pending.baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        client.m_sharedBase.files.insert(pending.path, pending.baseline);
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        const QString journal = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+        QString error;
+        QVERIFY2(SharedState::save(statePath, client.m_accountId, client.m_sharedBase, &error), qPrintable(error));
+        QVERIFY2(SharedState::savePendingRemoval(journal, client.m_accountId, pending, &error), qPrintable(error));
+        if (moved) {
+            QVERIFY2(SharedSnapshot::quarantineFile(client.m_sharedRoot, pending.path,
+                        pending.baseline.hash, recovery, pending.backupName, &error), qPrintable(error));
+        }
+        if (committed) {
+            client.m_sharedBase.files.remove(pending.path);
+            QVERIFY2(SharedState::save(statePath, client.m_accountId, client.m_sharedBase, &error),
+                     qPrintable(error));
+        }
+        client.previewSharedSync();
+        QTRY_VERIFY(!client.m_sharedScanBusy);
+        QVERIFY2(client.errorMessage().isEmpty(), qPrintable(client.errorMessage()));
+        QVERIFY(!QFileInfo::exists(journal));
+        QCOMPARE(local.exists(), !moved);
+        QCOMPARE(QFileInfo::exists(QDir(recovery).filePath(pending.backupName)), moved);
+        SharedState::State state;
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.contains(pending.path), !moved);
+    }
+
+    void interruptedSharedRemovalPreservesRecreatedFile()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        const QString recovery = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QVERIFY(QDir().mkpath(recovery));
+        SharedState::PendingRemoval pending;
+        pending.path = QStringLiteral("file.txt");
+        pending.backupName = QStringLiteral("saved");
+        pending.baseline.materialized = true;
+        pending.baseline.etag = "\"v1\"";
+        pending.baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        client.m_sharedBase.files.insert(pending.path, pending.baseline);
+        const QString journal = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, client.m_sharedBase, &error));
+        QVERIFY(SharedState::savePendingRemoval(journal, client.m_accountId, pending, &error));
+        QFile backup(QDir(recovery).filePath(pending.backupName));
+        QVERIFY(backup.open(QIODevice::WriteOnly));
+        QCOMPARE(backup.write("old"), qint64(3));
+        backup.close();
+        QFile recreated(QDir(client.m_sharedRoot).filePath(pending.path));
+        QVERIFY(recreated.open(QIODevice::WriteOnly));
+        QCOMPARE(recreated.write("new"), qint64(3));
+        recreated.close();
+        client.previewSharedSync();
+        QVERIFY(!client.m_sharedScanBusy);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(QFileInfo::exists(journal));
+        QVERIFY(recreated.open(QIODevice::ReadOnly));
+        QCOMPARE(recreated.readAll(), QByteArray("new"));
+        QVERIFY(backup.open(QIODevice::ReadOnly));
+        QCOMPARE(backup.readAll(), QByteArray("old"));
+    }
+
+    void interruptedDownloadRecovers_data()
+    {
+        QTest::addColumn<int>("step");
+        QTest::addColumn<bool>("conflict");
+        QTest::addColumn<bool>("hadBaseline");
+        QTest::addColumn<bool>("materializedBase");
+        QTest::newRow("before move") << 0 << false << true << true;
+        QTest::newRow("after move") << 1 << false << true << true;
+        QTest::newRow("after publication") << 2 << false << true << true;
+        QTest::newRow("after state update") << 3 << false << true << true;
+        QTest::newRow("changed local copy after move") << 1 << true << true << true;
+        QTest::newRow("independent copies before move") << 0 << true << false << true;
+        QTest::newRow("independent copies after move") << 1 << true << false << true;
+        QTest::newRow("independent copies after publication") << 2 << true << false << true;
+        QTest::newRow("independent copies after state update") << 3 << true << false << true;
+        QTest::newRow("replaced placeholder before move") << 0 << true << true << false;
+        QTest::newRow("replaced placeholder after move") << 1 << true << true << false;
+        QTest::newRow("replaced placeholder after publication") << 2 << true << true << false;
+        QTest::newRow("replaced placeholder after state update") << 3 << true << true << false;
+    }
+
+    void interruptedDownloadRecovers()
+    {
+        QFETCH(int, step);
+        QFETCH(bool, conflict);
+        QFETCH(bool, hadBaseline);
+        QFETCH(bool, materializedBase);
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        const QString recovery = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QVERIFY(QDir().mkpath(recovery));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("old"), qint64(3));
+        local.close();
+        QFile staged(QDir(recovery).filePath(QStringLiteral("staged")));
+        QVERIFY(staged.open(QIODevice::WriteOnly));
+        QCOMPARE(staged.write("new"), qint64(3));
+        staged.close();
+        SharedState::PendingRemoval pending;
+        pending.path = QStringLiteral("file.txt");
+        pending.backupName = QStringLiteral("backup");
+        pending.baseline.materialized = materializedBase;
+        pending.baseline.etag = "\"v1\"";
+        pending.baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        if (conflict) {
+            pending.sourceHash = pending.baseline.hash;
+            pending.baseline.hash = QCryptographicHash::hash("base", QCryptographicHash::Sha256).toHex();
+        }
+        pending.stagedName = QStringLiteral("staged");
+        pending.newEtag = "\"v2\"";
+        pending.newHash = QCryptographicHash::hash("new", QCryptographicHash::Sha256).toHex();
+        pending.hadBaseline = hadBaseline;
+        SharedState::State state;
+        if (hadBaseline)
+            state.files.insert(pending.path, pending.baseline);
+        const QString journal = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QString error;
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QVERIFY(SharedState::savePendingRemoval(journal, client.m_accountId, pending, &error));
+        if (step >= 1)
+            QVERIFY2(SharedSnapshot::quarantineFile(client.m_sharedRoot, pending.path,
+                        conflict ? pending.sourceHash : pending.baseline.hash,
+                        recovery, pending.backupName, &error), qPrintable(error));
+        if (step >= 2) {
+            QVERIFY2(SharedSnapshot::linkVerifiedFile(recovery, pending.stagedName,
+                        client.m_sharedRoot, pending.path, pending.newHash, &error), qPrintable(error));
+        }
+        if (step >= 3) {
+            SyncPlanner::Baseline replacement;
+            replacement.materialized = true;
+            replacement.etag = pending.newEtag;
+            replacement.hash = pending.newHash;
+            state.files.insert(pending.path, replacement);
+            QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        }
+        client.previewSharedSync();
+        QTRY_VERIFY(!client.m_sharedScanBusy);
+        QVERIFY2(client.errorMessage().isEmpty(), qPrintable(client.errorMessage()));
+        QVERIFY(!QFileInfo::exists(journal));
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), step == 0 ? QByteArray("old") : QByteArray("new"));
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        if (step == 0 && !hadBaseline)
+            QVERIFY(!state.files.contains(pending.path));
+        else
+            QCOMPARE(state.files.value(pending.path).etag,
+                     step == 0 ? pending.baseline.etag : pending.newEtag);
+    }
+
+    void interruptedDownloadDoesNotOverwriteNewLocalChanges()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        const QString recovery = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QVERIFY(QDir().mkpath(recovery));
+        SharedState::PendingRemoval pending;
+        pending.path = QStringLiteral("file.txt");
+        pending.backupName = QStringLiteral("backup");
+        pending.stagedName = QStringLiteral("staged");
+        pending.baseline.materialized = true;
+        pending.baseline.etag = "\"v1\"";
+        pending.baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        pending.newEtag = "\"v2\"";
+        pending.newHash = QCryptographicHash::hash("new", QCryptographicHash::Sha256).toHex();
+        SharedState::State state;
+        state.files.insert(pending.path, pending.baseline);
+        QString error;
+        const QString journal = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QVERIFY(SharedState::savePendingRemoval(journal, client.m_accountId, pending, &error));
+        for (const auto &entry : {qMakePair(QDir(recovery).filePath(QStringLiteral("backup")), QByteArray("old")),
+                                  qMakePair(QDir(recovery).filePath(QStringLiteral("staged")), QByteArray("new")),
+                                  qMakePair(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")), QByteArray("edited"))}) {
+            QFile file(entry.first);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(entry.second), qint64(entry.second.size()));
+        }
+
+        client.previewSharedSync();
+        QVERIFY(!client.m_sharedScanBusy);
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(QFileInfo::exists(journal));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::ReadOnly));
+        QCOMPARE(local.readAll(), QByteArray("edited"));
+        QFile backup(QDir(recovery).filePath(QStringLiteral("backup")));
+        QVERIFY(backup.open(QIODevice::ReadOnly));
+        QCOMPARE(backup.readAll(), QByteArray("old"));
+    }
+
+    void interruptedConflictRejectsInvalidStaging_data()
+    {
+        QTest::addColumn<bool>("missing");
+        QTest::newRow("missing staging file") << true;
+        QTest::newRow("changed staging file") << false;
+    }
+
+    void interruptedConflictRejectsInvalidStaging()
+    {
+        QFETCH(bool, missing);
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        const QString recovery = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        QVERIFY(QDir().mkpath(recovery));
+        SharedState::PendingRemoval pending;
+        pending.path = QStringLiteral("file.txt");
+        pending.backupName = QStringLiteral("backup");
+        pending.stagedName = QStringLiteral("staged");
+        pending.baseline.materialized = false;
+        pending.baseline.etag = "\"v1\"";
+        pending.baseline.hash = QCryptographicHash::hash("placeholder", QCryptographicHash::Sha256).toHex();
+        pending.sourceHash = QCryptographicHash::hash("local", QCryptographicHash::Sha256).toHex();
+        pending.newEtag = "\"v2\"";
+        pending.newHash = QCryptographicHash::hash("server", QCryptographicHash::Sha256).toHex();
+        client.m_sharedBase.files.insert(pending.path, pending.baseline);
+        QFile backup(QDir(recovery).filePath(pending.backupName));
+        QVERIFY(backup.open(QIODevice::WriteOnly));
+        QCOMPARE(backup.write("local"), qint64(5));
+        backup.close();
+        if (!missing) {
+            QFile staged(QDir(recovery).filePath(pending.stagedName));
+            QVERIFY(staged.open(QIODevice::WriteOnly));
+            QCOMPARE(staged.write("other"), qint64(5));
+        }
+        const QString journal = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+        QString error;
+        QVERIFY(SharedState::savePendingRemoval(journal, client.m_accountId, pending, &error));
+        QVERIFY(!client.recoverSharedRemoval(&error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(QFileInfo::exists(journal));
+        QVERIFY(!QFileInfo::exists(QDir(client.m_sharedRoot).filePath(pending.path)));
+        QVERIFY(backup.open(QIODevice::ReadOnly));
+        QCOMPARE(backup.readAll(), QByteArray("local"));
+        QCOMPARE(client.m_sharedBase.files.value(pending.path).etag, pending.baseline.etag);
+    }
+
+    void confirmedMissingLocalFileDeletesOnlyReviewedRemoteVersion()
+    {
+        QFETCH(int, status);
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.mutationStatus = status;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        QString error;
+        const QString statePath = QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+        QVERIFY(SharedState::save(statePath, client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        QSignalSpy applied(&client, &NextcloudClient::sharedSyncApplied);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().first().toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("delete-remote"));
+        client.confirmSharedSync();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QCOMPARE(applied.count(), status == 204 ? 1 : 0);
+        const int request = network.customVerbs.lastIndexOf("DELETE");
+        QVERIFY(request >= 0);
+        QCOMPARE(network.matchConditions.at(request), QByteArray("\"v1\""));
+        QCOMPARE(SharedState::load(statePath, client.m_accountId, &state, &error), SharedState::Loaded);
+        QCOMPARE(state.files.contains(QStringLiteral("file.txt")), status != 204);
+        if (status != 204)
+            QVERIFY(client.errorMessage().contains(QStringLiteral("412")));
+    }
+
+    void restoredLocalFilePreventsPendingRemoteDeletion()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        state.files.insert(QStringLiteral("file.txt"), baseline);
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        const QString rootPath = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
+        network.heldPaths.insert(rootPath);
+        client.confirmSharedSync();
+        QVERIFY(network.heldReplies.contains(rootPath));
+        QFile local(QDir(client.m_sharedRoot).filePath(QStringLiteral("file.txt")));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("restored"), qint64(8));
+        local.close();
+        network.heldReplies.value(rootPath)->complete();
+        QTRY_VERIFY(!client.m_sharedApplyPending);
+        QVERIFY(!network.customVerbs.contains("DELETE"));
+        QVERIFY(!client.errorMessage().isEmpty());
+    }
+
+    void boundedDownloadEnforcesLimitAndIfMatch()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        const QString path = QStringLiteral("/nextcloud/remote.php/dav/files/alice/small.txt");
+        network.downloads.insert(path, QByteArray("12345"));
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+
+        const QString target = QDir(root.path()).filePath(QStringLiteral("target"));
+        bool completed = false;
+        bool succeeded = false;
+        QString error;
+        client.downloadFile(QStringLiteral("small.txt"), QStringLiteral("small.txt"), target,
+                            QByteArray(),
+                            [&](bool ok, const QString &message, bool, const QByteArray &, bool) {
+            succeeded = ok;
+            error = message;
+            completed = true;
+        }, QByteArray("\"expected\""), 4);
+        QTRY_VERIFY(completed);
+        QVERIFY(!succeeded);
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!QFileInfo::exists(target));
+        QCOMPARE(network.matchConditions.last(), QByteArray("\"expected\""));
+
+        completed = false;
+        client.downloadFile(QStringLiteral("small.txt"), QStringLiteral("small.txt"), target,
+                            QByteArray(),
+                            [&](bool ok, const QString &, bool, const QByteArray &, bool) {
+            succeeded = ok;
+            completed = true;
+        }, QByteArray("\"expected\""), 5);
+        QTRY_VERIFY(completed);
+        QVERIFY(succeeded);
+        QFile downloaded(target);
+        QVERIFY(downloaded.open(QIODevice::ReadOnly));
+        QCOMPARE(downloaded.readAll(), QByteArray("12345"));
+    }
+
+    void backgroundSharedScanOnlyDetectsChanges()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"v1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        client.m_isBackgroundSync = true;
+        QSignalSpy finished(&client, &NextcloudClient::syncFinished);
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished.first().first().toBool(), true);
+        QCOMPARE(review.count(), 0);
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
+        QSettings settings;
+        settings.sync();
+        QCOMPARE(settings.value(client.accountSetting(
+                     QStringLiteral("shared/detectedChanges"))).toInt(), 1);
+        QVERIFY(settings.contains(client.accountSetting(QStringLiteral("shared/lastChecked"))));
+        client.m_isBackgroundSync = false;
+        client.readBackgroundSharedStatus();
+        QVERIFY(client.syncStatus().contains(QStringLiteral("1")));
+    }
+
+    void failedBackgroundSharedScanPreservesEarlierDetection()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.status = 0;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSettings settings;
+        settings.setValue(client.accountSetting(QStringLiteral("shared/detectedChanges")), 2);
+        settings.sync();
+        client.m_isBackgroundSync = true;
+        QSignalSpy finished(&client, &NextcloudClient::syncFinished);
+        client.previewSharedSync();
+        QTRY_COMPARE(finished.count(), 1);
+        QCOMPARE(finished.first().first().toBool(), false);
+        settings.sync();
+        QCOMPARE(settings.value(client.accountSetting(
+                     QStringLiteral("shared/detectedChanges"))).toInt(), 2);
+        QVERIFY(!settings.value(client.accountSetting(
+                     QStringLiteral("shared/checkError"))).toString().isEmpty());
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
+    }
+
+    void sharedScanRejectsIncompleteListings()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/new.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_VERIFY(!client.sharedScanBusy());
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(client.sharedSyncChanges().isEmpty());
+        QCOMPARE(review.count(), 0);
+    }
+
+    void sharedScanDistinguishesUnknownAndEmptyFileSizes()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/empty</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"1"</d:getetag><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/unknown</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+        network.listingBody.replace("</d:multistatus>",
+            R"(<d:response><d:href>/nextcloud/remote.php/dav/files/alice/invalid</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"3"</d:getetag><d:getcontentlength>-1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)");
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        const SyncPlanner::Remote empty = client.m_sharedRemoteFiles.value(QStringLiteral("empty"));
+        const SyncPlanner::Remote unknown = client.m_sharedRemoteFiles.value(QStringLiteral("unknown"));
+        QVERIFY(empty.sizeKnown);
+        QCOMPARE(empty.size, qulonglong(0));
+        QVERIFY(!unknown.sizeKnown);
+        QVERIFY(!client.m_sharedRemoteFiles.value(QStringLiteral("invalid")).sizeKnown);
+    }
+
+    void sharedScanRejectsMissingExistingRoot()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        SharedState::State state;
+        SyncPlanner::Baseline item;
+        item.etag = "\"v1\"";
+        item.hash = QByteArray(64, 'a');
+        state.files.insert(QStringLiteral("file.txt"), item);
+        QString error;
+        QVERIFY2(SharedState::save(QDir(client.m_cacheRoot).filePath(
+                                     QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error), qPrintable(error));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QVERIFY(!client.sharedScanBusy());
+        QVERIFY(!client.errorMessage().isEmpty());
+        QVERIFY(client.sharedSyncChanges().isEmpty());
+        QCOMPARE(review.count(), 0);
+    }
+
+    void sharedScanTraversesNestedDirectories()
+    {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        MockNetwork network;
+        network.listingBodies.insert(QStringLiteral("/nextcloud/remote.php/dav/files/alice/"),
+            R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"folder"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)");
+        network.listingBodies.insert(QStringLiteral("/nextcloud/remote.php/dav/files/alice/folder/"),
+            R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>"file"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)");
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QSignalSpy review(&client, &NextcloudClient::sharedReviewReady);
+        client.previewSharedSync();
+        QTRY_COMPARE(review.count(), 1);
+        QCOMPARE(client.sharedSyncChanges().size(), 2);
+        QCOMPARE(client.sharedSyncChanges()[0].toMap().value(QStringLiteral("path")).toString(),
+                 QStringLiteral("folder/new.txt"));
+        QCOMPARE(client.sharedSyncChanges()[1].toMap().value(QStringLiteral("action")).toString(),
+                 QStringLiteral("create-local-directory"));
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
     }
 
     void browserRestartAndLogout()
@@ -291,7 +2114,6 @@ private slots:
                 QVariantMap{{"path", "kept.txt"}, {"name", "kept.txt"},
                             {"isDirectory", false}, {"size", 4}}
             }));
-            saveCachedFile(client, QStringLiteral("kept.txt"), "kept");
         }
         network.status = 401;
         NextcloudClient client(nullptr, &network);
@@ -304,7 +2126,7 @@ private slots:
         QCOMPARE(client.filesForPath(QString()).first().toMap().value("name").toString(),
                  QStringLiteral("kept.txt"));
         client.openFile(QStringLiteral("kept.txt"), QStringLiteral("kept.txt"));
-        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.size(), 0);
         const int requestCount = network.urls.size();
         client.deleteRemoteFile(QStringLiteral("kept.txt"), false);
         QCOMPARE(network.urls.size(), requestCount);
@@ -369,7 +2191,6 @@ private slots:
                 QVariantMap{{"path", "folder/offline.txt"}, {"name", "offline.txt"},
                             {"isDirectory", false}, {"size", 7}}
             }));
-            saveCachedFile(client, QStringLiteral("folder/offline.txt"), "offline");
         }
         network.heldPaths.insert(principal);
         NextcloudClient client(nullptr, &network);
@@ -385,7 +2206,7 @@ private slots:
         const int requestCount = network.urls.size();
         client.loadDirectory(QStringLiteral("folder"));
         client.openFile(QStringLiteral("folder/offline.txt"), QStringLiteral("offline.txt"));
-        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.size(), 0);
         client.openFile(QStringLiteral("missing.txt"), QStringLiteral("missing.txt"));
         QVERIFY(!client.errorMessage().isEmpty());
         QCOMPARE(network.urls.size(), requestCount);
@@ -468,8 +2289,11 @@ private slots:
 
     void backgroundUsesSavedToken()
     {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
         MockNetwork network;
         NextcloudClient client(nullptr, &network);
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
         client.m_davUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/");
         client.m_collectionUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/files/alice/");
         client.m_pendingUsername = QStringLiteral("alice");
@@ -488,10 +2312,13 @@ private slots:
         QVERIFY(!network.authorizations.first().isEmpty());
     }
 
-    void backgroundWithoutPinsDoesNoNetworkWork()
+    void backgroundWithoutPinsStillChecksSharedFolder()
     {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
         MockNetwork network;
         NextcloudClient client(nullptr, &network);
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
         client.m_davUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/");
         client.m_collectionUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/files/alice/");
         client.m_pendingUsername = QStringLiteral("alice");
@@ -501,9 +2328,10 @@ private slots:
         QVERIFY(client.saveCredentials());
         QSignalSpy completed(&client, SIGNAL(syncFinished(bool)));
         client.runBackgroundSync();
-        QCOMPARE(completed.count(), 1);
+        QTRY_COMPARE(completed.count(), 1);
         QVERIFY(completed.first().first().toBool());
-        QVERIFY(network.urls.isEmpty());
+        QVERIFY(!network.urls.isEmpty());
+        QVERIFY(!QFileInfo::exists(client.m_sharedRoot));
         QVERIFY(!client.syncing());
     }
 
@@ -512,20 +2340,21 @@ private slots:
         NextcloudClient client;
         client.m_collectionUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/files/alice/");
         QVERIFY(client.selectAccount());
-        client.m_openManifest.insert(QStringLiteral("private.txt"), QJsonObject());
-        QVERIFY(client.saveOpenManifest());
+        QVERIFY(client.saveDirectoryListing(QStringLiteral("private"),
+                                           QVariantList{QVariantMap{{QStringLiteral("name"), QStringLiteral("alice.txt")}}}));
         const QString aliceDir = client.m_cacheRoot;
         QSettings().setValue(client.accountSetting("offline/pins"),
                              QVariantMap{{QStringLiteral("alice.txt"), false}});
         client.m_collectionUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/files/bob/");
         QVERIFY(client.selectAccount());
         QVERIFY(client.m_cacheRoot != aliceDir);
-        QVERIFY(client.m_openManifest.isEmpty());
+        QVERIFY(client.filesForPath(QStringLiteral("private")).isEmpty());
         QVERIFY(client.pinMap().isEmpty());
         QVERIFY(!client.hasOfflinePins());
         client.m_collectionUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/files/alice/");
         QVERIFY(client.selectAccount());
         QVERIFY(client.pinMap().contains(QStringLiteral("alice.txt")));
+        QCOMPARE(client.filesForPath(QStringLiteral("private")).size(), 1);
     }
 
     void storageRejectsUnsafePermissionsAndRemovalFailure()
@@ -596,13 +2425,14 @@ private slots:
         QVERIFY(cache.isValid());
         NextcloudClient client;
         prepareSync(client, cache.path());
+        client.m_tokenLogin = true;
         client.configureBackgroundTask();
         QCOMPARE(client.m_backgroundTask.maximumRunningTime(), 60);
         QCOMPARE(client.m_backgroundTask.interval(), 15 * 60);
         QVERIFY(client.m_backgroundTask.autostart());
     }
 
-    void deletingRemoteFolderRemovesPinsAndOfflineCaches()
+    void deletingRemoteFolderRemovesPinsAndDirectoryCache()
     {
         QTemporaryDir cache;
         QVERIFY(cache.isValid());
@@ -615,10 +2445,7 @@ private slots:
                                       {QStringLiteral("keep.txt"), false}});
         settings.sync();
         client.loadLocalState();
-        saveCachedFile(client, QStringLiteral("folder/child.txt"), "child");
-        saveCachedFile(client, QStringLiteral("keep.txt"), "keep");
-        const QString childCache = client.cachedFilePath(QStringLiteral("folder/child.txt"));
-        const QString keepCache = client.cachedFilePath(QStringLiteral("keep.txt"));
+        QVERIFY(client.saveDirectoryListing(QStringLiteral("folder"), QVariantList()));
         QSignalSpy operationChanged(&client, SIGNAL(fileOperationInProgressChanged()));
 
         client.deleteRemoteFile(QStringLiteral("folder"), true);
@@ -629,11 +2456,9 @@ private slots:
         const int request = network.customVerbs.indexOf("DELETE");
         QCOMPARE(network.urls.at(request).path(),
                  QStringLiteral("/nextcloud/remote.php/dav/files/alice/folder/"));
-        QVERIFY(!QFileInfo::exists(childCache));
-        QVERIFY(QFileInfo::exists(keepCache));
+        QVERIFY(!client.m_cachedDirectories.contains(QStringLiteral("folder")));
         QVERIFY(!client.isPinned(QStringLiteral("folder/child.txt")));
         QVERIFY(client.isPinned(QStringLiteral("keep.txt")));
-        QVERIFY(!client.m_manifest.contains(QStringLiteral("folder/child.txt")));
         QVERIFY(operationChanged.count() >= 2);
     }
 
@@ -647,17 +2472,15 @@ private slots:
         prepareSync(client, cache.path());
         QSettings().setValue(client.accountSetting("offline/pins"),
                              QVariantMap{{QStringLiteral("keep.txt"), false}});
-        saveCachedFile(client, QStringLiteral("keep.txt"), "keep");
-        const QString cached = client.cachedFilePath(QStringLiteral("keep.txt"));
+        QVERIFY(client.saveDirectoryListing(QStringLiteral("folder"), QVariantList()));
         client.deleteRemoteFile(QStringLiteral("keep.txt"), false);
         QTRY_VERIFY(!client.fileOperationInProgress());
-        QVERIFY(QFileInfo::exists(cached));
+        QVERIFY(client.m_cachedDirectories.contains(QStringLiteral("folder")));
         QVERIFY(client.isPinned(QStringLiteral("keep.txt")));
-        QVERIFY(client.m_manifest.contains(QStringLiteral("keep.txt")));
         QVERIFY(client.errorMessage().contains(QStringLiteral("HTTP 403")));
     }
 
-    void renamingRemoteFolderCarriesPinsAndOfflineFiles()
+    void renamingRemoteFolderMovesPinsAndInvalidatesDirectoryCache()
     {
         QTemporaryDir cache;
         QVERIFY(cache.isValid());
@@ -670,8 +2493,7 @@ private slots:
                           QVariantMap{{QStringLiteral("folder"), true}});
         settings.sync();
         client.loadLocalState();
-        saveCachedFile(client, QStringLiteral("folder/child.txt"), "child");
-        const QString cached = client.cachedFilePath(QStringLiteral("folder/child.txt"));
+        QVERIFY(client.saveDirectoryListing(QStringLiteral("folder"), QVariantList()));
 
         client.renameRemoteFile(QStringLiteral("folder"), QStringLiteral("renamed"), true);
         QTRY_VERIFY(!client.fileOperationInProgress());
@@ -684,10 +2506,7 @@ private slots:
         QVERIFY(client.isPinned(QStringLiteral("renamed")));
         QVERIFY(client.isPinned(QStringLiteral("renamed/child.txt")));
         QVERIFY(!client.isPinned(QStringLiteral("folder")));
-        QVERIFY(client.m_manifest.contains(QStringLiteral("renamed/child.txt")));
-        QVERIFY(!client.m_manifest.contains(QStringLiteral("folder/child.txt")));
-        QVERIFY(QFileInfo::exists(cached));
-        QVERIFY(client.cachedFileIsCurrent(QStringLiteral("renamed/child.txt")));
+        QVERIFY(!client.m_cachedDirectories.contains(QStringLiteral("folder")));
     }
 
     void unsafeRenameDoesNotSendRequest()
@@ -849,7 +2668,43 @@ private slots:
         QCOMPARE(downloaded.readAll(), QByteArray("remote contents"));
         downloaded.close();
         QVERIFY(QFile::remove(destination));
-        QVERIFY(!client.m_manifest.contains(name));
+        QVERIFY(client.errorMessage().isEmpty());
+        QStandardPaths::setTestModeEnabled(false);
+    }
+
+    void savesSharedFileToDownloadsOffline()
+    {
+        QTemporaryDir root;
+        MockNetwork network;
+        NextcloudClient client(nullptr, &network);
+        prepareSync(client, QDir(root.path()).filePath(QStringLiteral("private")));
+        client.m_sharedRoot = QDir(root.path()).filePath(QStringLiteral("public"));
+        QVERIFY(QDir().mkpath(client.m_sharedRoot));
+        const QString name = QFileInfo(root.path()).fileName() + QStringLiteral(".txt");
+        QFile local(QDir(client.m_sharedRoot).filePath(name));
+        QVERIFY(local.open(QIODevice::WriteOnly));
+        QCOMPARE(local.write("local edit"), qint64(10));
+        local.close();
+        SharedState::State state;
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = "\"v1\"";
+        baseline.hash = QCryptographicHash::hash("earlier", QCryptographicHash::Sha256).toHex();
+        state.files.insert(name, baseline);
+        QString error;
+        QVERIFY(SharedState::save(QDir(client.m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                  client.m_accountId, state, &error));
+        QStandardPaths::setTestModeEnabled(true);
+        const QString downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        QVERIFY(QDir().mkpath(downloads));
+        client.setRestoreOffline(true);
+        client.downloadToDevice(name);
+        QFile saved(QDir(downloads).filePath(name));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), QByteArray("local edit"));
+        saved.close();
+        QVERIFY(saved.remove());
+        QVERIFY(network.urls.isEmpty());
         QVERIFY(client.errorMessage().isEmpty());
         QStandardPaths::setTestModeEnabled(false);
     }
@@ -910,29 +2765,6 @@ private slots:
         QCOMPARE(finished.count(), 0);
     }
 
-    void completedSyncStaysIdleWhileScheduled()
-    {
-        QTemporaryDir cache;
-        MockNetwork network;
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        QSettings().setValue(client.accountSetting("offline/pins"),
-                             QVariantMap{{QStringLiteral("file.txt"), false}});
-        QSignalSpy finished(&client, SIGNAL(syncFinished(bool)));
-        QSignalSpy refresh(&client, SIGNAL(listingRefreshRequested()));
-        client.startSync();
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(finished.first().first().toBool());
-        QCOMPARE(refresh.count(), 1);
-        const int requestCount = network.urls.size();
-        client.updateBackgroundTaskState(RuntimeManager::Task::Waiting);
-        QTest::qWait(1100);
-        QCOMPARE(network.urls.size(), requestCount);
-        QVERIFY(!client.syncing());
-        QVERIFY(!client.backgroundSyncing());
-        QVERIFY(!client.m_pinReconcileTimer.isActive());
-    }
-
     void idleAndStaleMarkersDoNotAppearActive()
     {
         QTemporaryDir cache;
@@ -958,77 +2790,6 @@ private slots:
         QVERIFY(client.syncStatus().contains(QStringLiteral("may have been interrupted")));
     }
 
-    void pinChangesDuringForegroundSyncAreReconciled()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        const QString root = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
-        network.heldPaths.insert(root);
-        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/new.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>new</d:getetag><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
-        network.downloads.insert(root + "new.txt", "new");
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        QSettings().setValue(client.accountSetting("offline/pins"),
-                             QVariantMap{{QStringLiteral("old.txt"), false}});
-        saveCachedFile(client, QStringLiteral("old.txt"), "old");
-        const QString oldFile = client.cachedFilePath(QStringLiteral("old.txt"));
-        QSignalSpy finished(&client, SIGNAL(syncFinished(bool)));
-        client.startSync();
-        QVERIFY(client.syncing());
-        client.togglePin(QStringLiteral("old.txt"), false);
-        client.togglePin(QStringLiteral("new.txt"), false);
-        QVERIFY(!client.isPinned(QStringLiteral("old.txt")));
-        QVERIFY(client.isPinned(QStringLiteral("new.txt")));
-        QVERIFY(QFileInfo::exists(oldFile));
-        network.heldPaths.clear();
-        network.heldReplies.value(root)->complete();
-        QTRY_COMPARE(finished.count(), 2);
-        QVERIFY(!finished.first().first().toBool());
-        QVERIFY(finished.last().first().toBool());
-        QVERIFY(!QFileInfo::exists(oldFile));
-        QVERIFY(client.cachedFileIsCurrent(QStringLiteral("new.txt")));
-        QVERIFY(!QSettings().value(client.accountSetting("offline/pinsDirty"), false).toBool());
-    }
-
-    void pinChangesDuringBackgroundSyncAreQueued()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork workerNetwork;
-        MockNetwork foregroundNetwork;
-        const QString root = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
-        workerNetwork.heldPaths.insert(root);
-        NextcloudClient worker(nullptr, &workerNetwork);
-        NextcloudClient foreground(nullptr, &foregroundNetwork);
-        prepareSync(worker, cache.path());
-        prepareSync(foreground, cache.path());
-        QSettings().setValue(worker.accountSetting("offline/pins"),
-                             QVariantMap{{QStringLiteral("old.txt"), false}});
-        saveCachedFile(worker, QStringLiteral("old.txt"), "old");
-        const QString oldFile = worker.cachedFilePath(QStringLiteral("old.txt"));
-        worker.m_isBackgroundSync = true;
-        worker.startSync();
-        foreground.m_backgroundTask.stateChanged(RuntimeManager::Task::Running);
-        foreground.togglePin(QStringLiteral("old.txt"), false);
-        foreground.togglePin(QStringLiteral("new.txt"), false);
-        QVERIFY(foreground.isPinned(QStringLiteral("new.txt")));
-        QTest::qWait(50);
-        QVERIFY(foregroundNetwork.urls.isEmpty());
-        QVERIFY(QFileInfo::exists(oldFile));
-        QSignalSpy workerFinished(&worker, SIGNAL(syncFinished(bool)));
-        workerNetwork.heldReplies.value(root)->complete();
-        QTRY_COMPARE(workerFinished.count(), 1);
-        QVERIFY(!workerFinished.first().first().toBool());
-        QVERIFY(QFileInfo::exists(oldFile));
-        foreground.m_backgroundTask.stateChanged(RuntimeManager::Task::Waiting);
-        QSignalSpy foregroundFinished(&foreground, SIGNAL(syncFinished(bool)));
-        QTRY_COMPARE(foregroundFinished.count(), 1);
-        QVERIFY(foregroundFinished.first().first().toBool());
-        QVERIFY(!QFileInfo::exists(oldFile));
-        QVERIFY(foreground.isPinned(QStringLiteral("new.txt")));
-    }
-
     void inheritedPinCannotBeRemovedIndividually()
     {
         QTemporaryDir cache;
@@ -1042,337 +2803,35 @@ private slots:
         QCOMPARE(client.pinMap().size(), 1);
     }
 
-    void removingLastPinCleansOnlyLocalCache()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        saveCachedFile(client, QStringLiteral("folder/old.txt"), "old");
-        const QString file = client.cachedFilePath(QStringLiteral("folder/old.txt"));
-        QSignalSpy finished(&client, SIGNAL(syncFinished(bool)));
-        client.togglePin(QStringLiteral("folder"), true);
-        QVERIFY(!client.hasOfflinePins());
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(finished.first().first().toBool());
-        QVERIFY(!QFileInfo::exists(file));
-        QVERIFY(network.operations.isEmpty());
-    }
-
-    void openingPinnedFileDoesNotRaceBackgroundManifest()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork workerNetwork;
-        MockNetwork foregroundNetwork;
-        const QString root = QStringLiteral("/nextcloud/remote.php/dav/files/alice/");
-        workerNetwork.heldPaths.insert(root + "folder/");
-        foregroundNetwork.downloads.insert(root + "folder/open.txt", "contents");
-        NextcloudClient worker(nullptr, &workerNetwork);
-        NextcloudClient foreground(nullptr, &foregroundNetwork);
-        prepareSync(worker, cache.path());
-        prepareSync(foreground, cache.path());
-        worker.m_isBackgroundSync = true;
-        worker.startSync();
-        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
-        foreground.openFile(QStringLiteral("folder/open.txt"), QStringLiteral("open.txt"));
-        QTRY_COMPARE(opened.size(), 1);
-        QVERIFY(opened.first().toLocalFile().contains(QStringLiteral("/opened/")));
-        QVERIFY(!foreground.m_manifest.contains(QStringLiteral("folder/open.txt")));
-        worker.backgroundSyncTimedOut();
-        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
-    }
-
-    void backgroundProgressReachesForegroundAndClears()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        network.heldPaths.insert(QStringLiteral("/nextcloud/remote.php/dav/files/alice/folder/"));
-        NextcloudClient worker(nullptr, &network);
-        prepareSync(worker, cache.path());
-        worker.m_isBackgroundSync = true;
-        NextcloudClient foreground;
-        prepareSync(foreground, cache.path());
-        worker.startSync();
-        foreground.m_backgroundTask.stateChanged(RuntimeManager::Task::Running);
-        worker.setDownloadProgress(QStringLiteral("folder/file.txt"), 25, 100);
-        foreground.readBackgroundProgress();
-        QVERIFY(foreground.backgroundSyncing());
-        QCOMPARE(foreground.backgroundDownloadProgress()
-                 .value(QStringLiteral("folder/file.txt")).toDouble(), 0.25);
-        QSettings().setValue(foreground.accountSetting("offline/syncStatus"),
-                             QStringLiteral("Time limit reached; retry."));
-        QSettings().sync();
-        foreground.m_backgroundTask.stateChanged(RuntimeManager::Task::Waiting);
-        QVERIFY(!foreground.backgroundSyncing());
-        QVERIFY(foreground.backgroundDownloadProgress().isEmpty());
-        QCOMPARE(foreground.syncStatus(), QStringLiteral("Time limit reached; retry."));
-        worker.backgroundSyncTimedOut();
-    }
-
-    void interruptedScanKeepsCachedFiles()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        const QString folder = QStringLiteral("/nextcloud/remote.php/dav/files/alice/folder/");
-        network.heldPaths.insert(folder);
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        saveCachedFile(client, QStringLiteral("folder/old.txt"), "old content");
-        const QString oldFile = client.cachedFilePath(QStringLiteral("folder/old.txt"));
-        QSignalSpy completed(&client, SIGNAL(syncFinished(bool)));
-        client.startSync();
-        QVERIFY2(client.syncing(), qPrintable(client.errorMessage()));
-        QTRY_VERIFY(network.urls.size() == 1);
-        QVERIFY(QSettings().value(client.accountSetting("offline/syncInProgress")).toBool());
-        client.backgroundSyncTimedOut();
-        QCOMPARE(completed.count(), 1);
-        QVERIFY(!completed.first().first().toBool());
-        QVERIFY(QFileInfo::exists(oldFile));
-        QVERIFY(client.lastSync().isEmpty());
-        QVERIFY(client.syncStatus().contains(QStringLiteral("time limit")));
-        QVERIFY(!QSettings().contains(client.accountSetting("offline/syncInProgress")));
-    }
-
-    void interruptedDownloadRetriesWithoutPruning()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        const QString prefix = QStringLiteral("/nextcloud/remote.php/dav/files/alice/folder/");
-        network.listingBody = R"(<d:multistatus xmlns:d="DAV:"><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/first.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>first-etag</d:getetag><d:getcontentlength>5</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/nextcloud/remote.php/dav/files/alice/folder/second.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>second-etag</d:getetag><d:getcontentlength>6</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
-        network.downloads.insert(prefix + "first.txt", "first");
-        network.downloads.insert(prefix + "second.txt", "second");
-        network.heldPaths.insert(prefix + "second.txt");
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        saveCachedFile(client, QStringLiteral("folder/second.txt"), "previous");
-        saveCachedFile(client, QStringLiteral("folder/deleted.txt"), "deleted remotely");
-        const QString secondFile = client.cachedFilePath(QStringLiteral("folder/second.txt"));
-        const QString deletedFile = client.cachedFilePath(QStringLiteral("folder/deleted.txt"));
-        QSignalSpy completed(&client, SIGNAL(syncFinished(bool)));
-        client.startSync();
-        QVERIFY2(client.syncing(), qPrintable(client.errorMessage()));
-        QTRY_VERIFY(network.urls.contains(QUrl("https://cloud.example.test" + prefix + "second.txt")));
-        QTest::qWait(10);
-        client.backgroundSyncTimedOut();
-        QCOMPARE(completed.count(), 1);
-        QVERIFY(!completed.first().first().toBool());
-        QVERIFY(QFileInfo::exists(deletedFile));
-        QFile old(secondFile);
-        QVERIFY(old.open(QIODevice::ReadOnly));
-        QCOMPARE(old.readAll(), QByteArray("previous"));
-        old.close();
-        QVERIFY(client.cachedFileIsCurrent(QStringLiteral("folder/first.txt")));
-
-        network.heldPaths.clear();
-        client.startSync();
-        QVERIFY2(client.syncing(), qPrintable(client.errorMessage()));
-        QTRY_COMPARE(completed.count(), 2);
-        QVERIFY(completed.last().first().toBool());
-        QVERIFY(!QFileInfo::exists(deletedFile));
-        QVERIFY(client.cachedFileIsCurrent(QStringLiteral("folder/second.txt")));
-        QCOMPARE(network.urls.count(QUrl("https://cloud.example.test" + prefix + "first.txt")), 1);
-        QCOMPARE(network.urls.count(QUrl("https://cloud.example.test" + prefix + "second.txt")), 2);
-    }
-
-    void processDeathIsReportedOnRestart()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        network.heldPaths.insert(QStringLiteral("/nextcloud/remote.php/dav/files/alice/folder/"));
-        QString accountId;
-        {
-            NextcloudClient client(nullptr, &network);
-            prepareSync(client, cache.path());
-            accountId = client.m_accountId;
-            saveCachedFile(client, QStringLiteral("folder/old.txt"), "old");
-            client.startSync();
-            QTRY_VERIFY(network.urls.size() == 1);
-        }
-        NextcloudClient restarted;
-        restarted.m_accountId = accountId;
-        restarted.m_cacheRoot = cache.path();
-        restarted.loadLocalState();
-        QVERIFY(restarted.syncStatus().contains(QStringLiteral("may have been interrupted")));
-        QVERIFY(restarted.offlineSyncFailed());
-        QVERIFY(QFileInfo::exists(QDir(cache.path()).filePath(
-            QStringLiteral("files/") + QFileInfo(restarted.cachePath(
-                QStringLiteral("folder/old.txt"), QStringLiteral("old.txt"))).fileName())));
-    }
-
-    void openedFileCacheValidatesAndRefreshes()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        const QString path = QStringLiteral("folder/open.txt");
-        const QString remote = QStringLiteral("/nextcloud/remote.php/dav/files/alice/") + path;
-        network.downloads.insert(remote, "first");
-        network.etags.insert(remote, "\"v1\"");
-        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
-        QString target;
-        {
-            NextcloudClient client(nullptr, &network);
-            prepareSync(client, cache.path());
-            QSettings().remove(client.accountSetting("offline/pins"));
-            QSignalSpy progress(&client, SIGNAL(downloadProgressChanged()));
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 1);
-            QVERIFY(progress.count() > 0);
-            QVERIFY(client.downloadProgress().isEmpty());
-            QVERIFY(!client.isPinned(path));
-            QCOMPARE(client.m_openManifest.value(path).toObject()
-                     .value(QStringLiteral("etag")).toString(), QStringLiteral("\"v1\""));
-            target = opened.last().toLocalFile();
-            QVERIFY(QFileInfo::exists(target));
-            QCOMPARE(network.conditions.last(), QByteArray());
-        }
-        {
-            NextcloudClient client(nullptr, &network);
-            prepareSync(client, cache.path());
-            QSettings().remove(client.accountSetting("offline/pins"));
-            client.loadLocalState();
-            QCOMPARE(client.m_openManifest.value(path).toObject()
-                     .value(QStringLiteral("etag")).toString(), QStringLiteral("\"v1\""));
-            QSignalSpy progress(&client, SIGNAL(downloadProgressChanged()));
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 2);
-            QCOMPARE(network.conditions.last(), QByteArray("\"v1\""));
-            QCOMPARE(progress.count(), 0);
-            QCOMPARE(opened.last().toLocalFile(), target);
-
-            network.etags[remote] = "\"v2\"";
-            network.downloads[remote] = "second";
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 3);
-            QCOMPARE(network.conditions.last(), QByteArray("\"v1\""));
-            QFile file(target);
-            QVERIFY(file.open(QIODevice::ReadOnly));
-            QCOMPARE(file.readAll(), QByteArray("second"));
-            file.close();
-
-            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
-            QCOMPARE(file.write("local edit"), qint64(10));
-            file.close();
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 4);
-            QCOMPARE(network.conditions.last(), QByteArray());
-            QVERIFY(file.open(QIODevice::ReadOnly));
-            QCOMPARE(file.readAll(), QByteArray("second"));
-            file.close();
-
-            network.etags[remote] = "W/\"weak\"";
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 5);
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 6);
-            QCOMPARE(network.conditions.last(), QByteArray());
-
-            network.status = 0;
-            client.openFile(path, QStringLiteral("open.txt"));
-            QTRY_COMPARE(opened.size(), 7);
-            QCOMPARE(opened.last().toLocalFile(), target);
-            QVERIFY(client.errorMessage().contains(QStringLiteral("older")));
-            QVERIFY(client.downloadProgress().isEmpty());
-
-            const int requestCount = network.urls.size();
-            client.setRestoreOffline(true);
-            client.openFile(path, QStringLiteral("open.txt"));
-            QCOMPARE(opened.size(), 8);
-            QCOMPARE(network.urls.size(), requestCount);
-            QVERIFY(client.errorMessage().contains(QStringLiteral("older")));
-            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
-            QCOMPARE(file.write("local edit"), qint64(10));
-            file.close();
-            client.openFile(path, QStringLiteral("open.txt"));
-            QCOMPARE(opened.size(), 8);
-            QVERIFY(client.errorMessage().contains(QStringLiteral("No verified saved copy")));
-            QVERIFY(file.remove());
-            client.openFile(path, QStringLiteral("open.txt"));
-            QCOMPARE(opened.size(), 8);
-            QVERIFY(client.errorMessage().contains(QStringLiteral("No verified saved copy")));
-        }
-        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
-    }
-
-    void rejectedOnlineRequestDoesNotOpenCachedCopy()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        const QString path = QStringLiteral("open.txt");
-        const QString remote = QStringLiteral("/nextcloud/remote.php/dav/files/alice/open.txt");
-        network.downloads.insert(remote, "saved");
-        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        QSettings().remove(client.accountSetting("offline/pins"));
-        client.openFile(path, path);
-        QTRY_COMPARE(opened.size(), 1);
-        network.status = 401;
-        client.openFile(path, path);
-        QTRY_VERIFY(!client.errorMessage().isEmpty());
-        QCOMPARE(opened.size(), 1);
-        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
-    }
-
-    void openedFileCacheIsAccountScoped()
-    {
-        QTemporaryDir cache;
-        QVERIFY(cache.isValid());
-        MockNetwork network;
-        const QString path = QStringLiteral("private-isolation-check.txt");
-        network.downloads.insert(
-            QStringLiteral("/nextcloud/remote.php/dav/files/alice/") + path, "alice");
-        QDesktopServices::setUrlHandler(QStringLiteral("file"), this, "open");
-        NextcloudClient client(nullptr, &network);
-        prepareSync(client, cache.path());
-        QSettings().remove(client.accountSetting("offline/pins"));
-        client.openFile(path, path);
-        QTRY_COMPARE(opened.size(), 1);
-        client.m_collectionUrl = QUrl("https://cloud.example.test/nextcloud/remote.php/dav/files/bob/");
-        QVERIFY(client.selectAccount());
-        client.setRestoreOffline(true);
-        client.openFile(path, path);
-        QCOMPARE(opened.size(), 1);
-        QVERIFY(client.errorMessage().contains(QStringLiteral("No verified saved copy")));
-        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
-    }
-
     void downloadProgressTracksBytesAndCancellation()
     {
         QTemporaryDir cache;
-        QVERIFY(cache.isValid());
         MockNetwork network;
         const QString path = QStringLiteral("folder/open.txt");
         const QString remote = QStringLiteral("/nextcloud/remote.php/dav/files/alice/") + path;
+        const QString target = QDir(cache.path()).filePath(QStringLiteral("download"));
         network.downloads.insert(remote, "hello");
         network.heldPaths.insert(remote);
         NextcloudClient client(nullptr, &network);
         prepareSync(client, cache.path());
-        QSettings().remove(client.accountSetting("offline/pins"));
-        client.openFile(path, QStringLiteral("open.txt"));
+        const auto finished = [](bool, const QString &, bool, const QByteArray &, bool) {};
+        client.downloadFile(path, QStringLiteral("open.txt"), target, QByteArray(), finished);
         QTRY_COMPARE(client.downloadProgress().value(path).toDouble(), 0.5);
         client.logout();
         QVERIFY(client.downloadProgress().isEmpty());
-        QVERIFY(!QFileInfo::exists(QDir(cache.path()).filePath(
-            QStringLiteral("opened/") + QFileInfo(client.cachePath(path, QStringLiteral("open.txt"))).fileName())));
+        QVERIFY(!QFileInfo::exists(target));
 
         prepareSync(client, cache.path());
-        QSettings().remove(client.accountSetting("offline/pins"));
         network.unknownLengthPaths.insert(remote);
-        client.openFile(path, QStringLiteral("open.txt"));
+        client.downloadFile(path, QStringLiteral("open.txt"), target, QByteArray(), finished);
         QTRY_VERIFY(client.downloadProgress().contains(path));
         QTest::qWait(10);
         QCOMPARE(client.downloadProgress().value(path).toDouble(), -1.0);
         client.logout();
         QVERIFY(client.downloadProgress().isEmpty());
+        QVERIFY(!QFileInfo::exists(target));
     }
+
 };
 
 QTEST_MAIN(TokenLoginTests)

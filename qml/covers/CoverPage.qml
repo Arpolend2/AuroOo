@@ -4,6 +4,7 @@ import Sailfish.Silica 1.0
 CoverBackground {
     id: cover
     property alias uploadAction: coverUploadAction
+    property alias sharedFolderAction: openSharedFolderAction
 
     Column {
         id: contents
@@ -109,6 +110,22 @@ CoverBackground {
             objectName: "uploadCoverAction"
             iconSource: Qt.resolvedUrl("../icons/cover-upload.svg")
             onTriggered: nextcloudClient.requestCoverUpload()
+        }
+        CoverAction {
+            id: openSharedFolderAction
+            objectName: "openSharedFolderCoverAction"
+            iconSource: "image://theme/icon-m-file-folder"
+            onTriggered: nextcloudClient.openSharedSyncFolder()
+        }
+    }
+
+    CoverActionList {
+        objectName: "sharedFolderFallbackActions"
+        enabled: !nextcloudClient.authenticated || nextcloudClient.fileOperationInProgress
+        CoverAction {
+            objectName: "openSharedFolderFallbackAction"
+            iconSource: "image://theme/icon-m-file-folder"
+            onTriggered: nextcloudClient.openSharedSyncFolder()
         }
     }
 }

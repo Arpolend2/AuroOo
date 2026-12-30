@@ -44,6 +44,30 @@
         <translation>Сведения о хранилище недоступны</translation>
     </message>
     <message>
+        <source>%1/%2 GB used</source>
+        <translation>%1/%2 ГБ занято</translation>
+    </message>
+    <message>
+        <source>%1 GB used</source>
+        <translation>%1 ГБ занято</translation>
+    </message>
+    <message>
+        <source>Session status</source>
+        <translation>Состояние сеанса</translation>
+    </message>
+    <message>
+        <source>Synchronization</source>
+        <translation>Синхронизация</translation>
+    </message>
+    <message>
+        <source>Storage warning</source>
+        <translation>Предупреждение хранилища</translation>
+    </message>
+    <message>
+        <source>Error</source>
+        <translation>Ошибка</translation>
+    </message>
+    <message>
         <source>Storage: %1 used, %2 available (unlimited quota)</source>
         <translation>Хранилище: занято %1, доступно %2 (без ограничения квоты)</translation>
     </message>
@@ -54,6 +78,205 @@
     <message>
         <source>Storage: %1 used / %2 total (%3 available)</source>
         <translation>Хранилище: занято %1 из %2 (доступно %3)</translation>
+    </message>
+</context>
+<context>
+    <name>SyncReviewPage</name>
+    <message>
+        <source>Download pinned file to device</source>
+        <translation>Скачать закреплённый файл на устройство</translation>
+    </message>
+    <message>
+        <source>Downloads this pinned file to the shared folder.</source>
+        <translation>Скачивает закреплённый файл в общую папку.</translation>
+    </message>
+    <message>
+        <source>Review synchronization changes</source>
+        <translation>Проверьте изменения синхронизации</translation>
+    </message>
+    <message>
+        <source>Changes to review: %1</source>
+        <translation>Изменений для проверки: %1</translation>
+    </message>
+    <message>
+        <source>Conflicts: %1</source>
+        <translation>Конфликтов: %1</translation>
+    </message>
+    <message>
+        <source>No changes to review.</source>
+        <translation>Нет изменений для проверки.</translation>
+    </message>
+    <message>
+        <source>Choose a change to view details.</source>
+        <translation>Выберите изменение, чтобы посмотреть подробности.</translation>
+    </message>
+    <message>
+        <source>Change details</source>
+        <translation>Подробности изменения</translation>
+    </message>
+    <message>
+        <source>Back to changes</source>
+        <translation>К списку изменений</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Отмена</translation>
+    </message>
+    <message>
+        <source>Confirm changes</source>
+        <translation>Подтвердить изменения</translation>
+    </message>
+    <message>
+        <source>Create placeholder on device</source>
+        <translation>Создать заглушку на устройстве</translation>
+    </message>
+    <message>
+        <source>Update local placeholder</source>
+        <translation>Обновить локальную заглушку</translation>
+    </message>
+    <message>
+        <source>Download to device</source>
+        <translation>Скачать на устройство</translation>
+    </message>
+    <message>
+        <source>Upload to server</source>
+        <translation>Загрузить на сервер</translation>
+    </message>
+    <message>
+        <source>Delete from device</source>
+        <translation>Удалить с устройства</translation>
+    </message>
+    <message>
+        <source>Remove deleted file's sync record</source>
+        <translation>Удалить запись о синхронизации файла</translation>
+    </message>
+    <message>
+        <source>Keep changed server file</source>
+        <translation>Сохранить изменённый файл на сервере</translation>
+    </message>
+    <message>
+        <source>Keep changed device file</source>
+        <translation>Сохранить изменённый файл на устройстве</translation>
+    </message>
+    <message>
+        <source>Keep both changed versions</source>
+        <translation>Сохранить обе изменённые версии</translation>
+    </message>
+    <message>
+        <source>Keeps the changed local version as a separate file and downloads the server version. The separate file is offered for upload during the next review.</source>
+        <translation>Сохраняет изменённую локальную версию отдельным файлом и загружает серверную. При следующей проверке отдельный файл будет предложен для отправки.</translation>
+    </message>
+    <message>
+        <source>The local copy was deleted while the server copy changed. Restores the server file as a placeholder.</source>
+        <translation>Локальная копия удалена, а серверная изменилась. Восстанавливает серверный файл как заглушку.</translation>
+    </message>
+    <message>
+        <source>The server copy was deleted while the local copy changed. Restores the local file on the server.</source>
+        <translation>Серверная копия удалена, а локальная изменилась. Восстанавливает локальный файл на сервере.</translation>
+    </message>
+    <message>
+        <source>Restore placeholder sync record</source>
+        <translation>Восстановить запись о заглушке</translation>
+    </message>
+    <message>
+        <source>Records an existing verified placeholder for synchronization.</source>
+        <translation>Добавляет проверенную заглушку в состояние синхронизации.</translation>
+    </message>
+    <message>
+        <source>Record existing folder</source>
+        <translation>Учесть существующую папку</translation>
+    </message>
+    <message>
+        <source>Records the existing folder on both sides for synchronization.</source>
+        <translation>Добавляет существующую с обеих сторон папку в состояние синхронизации.</translation>
+    </message>
+    <message>
+        <source>Remove deleted folder's sync record</source>
+        <translation>Удалить запись о синхронизации папки</translation>
+    </message>
+    <message>
+        <source>Both folders are absent. Removes the outdated synchronization record.</source>
+        <translation>Обе папки отсутствуют. Удаляет устаревшую запись о синхронизации.</translation>
+    </message>
+    <message>
+        <source>Both copies are absent. Removes the outdated synchronization record.</source>
+        <translation>Обе копии отсутствуют. Удаляет устаревшую запись о синхронизации.</translation>
+    </message>
+    <message>
+        <source>Delete from server</source>
+        <translation>Удалить с сервера</translation>
+    </message>
+    <message>
+        <source>Conflicting changes</source>
+        <translation>Конфликт изменений</translation>
+    </message>
+    <message>
+        <source>Create folder on device</source>
+        <translation>Создать папку на устройстве</translation>
+    </message>
+    <message>
+        <source>Create folder on server</source>
+        <translation>Создать папку на сервере</translation>
+    </message>
+    <message>
+        <source>Delete folder from device</source>
+        <translation>Удалить папку с устройства</translation>
+    </message>
+    <message>
+        <source>Delete folder from server</source>
+        <translation>Удалить папку с сервера</translation>
+    </message>
+    <message>
+        <source>Creates a local placeholder without downloading file contents.</source>
+        <translation>Создаёт локальную заглушку без загрузки содержимого файла.</translation>
+    </message>
+    <message>
+        <source>Refreshes the local placeholder using server metadata.</source>
+        <translation>Обновляет сведения локальной заглушки по данным сервера.</translation>
+    </message>
+    <message>
+        <source>Downloads the server copy to this device.</source>
+        <translation>Скачивает копию с сервера на это устройство.</translation>
+    </message>
+    <message>
+        <source>Uploads this device's copy to the server.</source>
+        <translation>Загружает копию с этого устройства на сервер.</translation>
+    </message>
+    <message>
+        <source>Removes the file from the shared folder and keeps a copy in the app's recovery storage.</source>
+        <translation>Удаляет файл из общей папки и сохраняет копию в хранилище восстановления приложения.</translation>
+    </message>
+    <message>
+        <source>Deletes the remote copy from the server.</source>
+        <translation>Удаляет копию с сервера.</translation>
+    </message>
+    <message>
+        <source>The local and server versions differ. This conflict is not resolved automatically.</source>
+        <translation>Локальная версия отличается от серверной. Этот конфликт не разрешается автоматически.</translation>
+    </message>
+    <message>
+        <source>Creates this folder on the device.</source>
+        <translation>Создаёт эту папку на устройстве.</translation>
+    </message>
+    <message>
+        <source>Creates this folder on the server.</source>
+        <translation>Создаёт эту папку на сервере.</translation>
+    </message>
+    <message>
+        <source>Deletes this folder from the device.</source>
+        <translation>Удаляет эту папку с устройства.</translation>
+    </message>
+    <message>
+        <source>Deletes this folder from the server after checking that it is empty. Server-side deletion is recursive.</source>
+        <translation>Удаляет папку с сервера после проверки, что она пуста. Удаление на сервере рекурсивное.</translation>
+    </message>
+    <message>
+        <source>Unknown change type: %1</source>
+        <translation>Неизвестный тип изменения: %1</translation>
+    </message>
+    <message>
+        <source>Unknown change. Review it before proceeding.</source>
+        <translation>Неизвестное изменение. Проверьте его перед продолжением.</translation>
     </message>
 </context>
 <context>
@@ -204,16 +427,284 @@
 <context>
     <name>NextcloudClient</name>
     <message>
+        <source>Could not safely open the old file cache.</source>
+        <translation>Не удалось безопасно открыть старый кэш файлов.</translation>
+    </message>
+    <message>
+        <source>Could not remove the old private file cache safely.</source>
+        <translation>Не удалось безопасно удалить старый кэш файлов приложения.</translation>
+    </message>
+    <message>
+        <source>The old file cache cannot be removed while another sync is running.</source>
+        <translation>Невозможно удалить старый кэш файлов во время другой синхронизации.</translation>
+    </message>
+    <message>
+        <source>Could not read the old file cache cleanup state.</source>
+        <translation>Не удалось прочитать состояние очистки старого кэша файлов.</translation>
+    </message>
+    <message>
+        <source>The old file cache was removed, but its cleanup state could not be saved.</source>
+        <translation>Старый кэш файлов удалён, но сохранить состояние очистки не удалось.</translation>
+    </message>
+    <message>
+        <source>Could not create temporary storage.</source>
+        <translation>Не удалось создать временное хранилище.</translation>
+    </message>
+    <message>
+        <source>Could not create private account storage.</source>
+        <translation>Не удалось создать хранилище учётной записи.</translation>
+    </message>
+    <message>
+        <source>Could not write to temporary storage.</source>
+        <translation>Не удалось записать данные во временное хранилище.</translation>
+    </message>
+    <message>
+        <source>Could not write the downloaded file to temporary storage.</source>
+        <translation>Не удалось записать загруженный файл во временное хранилище.</translation>
+    </message>
+    <message>
+        <source>Could not create a temporary copy.</source>
+        <translation>Не удалось создать временную копию.</translation>
+    </message>
+    <message>
+        <source>The file is no longer available. Review the changes again.</source>
+        <translation>Файл больше недоступен. Проверьте изменения заново.</translation>
+    </message>
+    <message>
+        <source>Sign in with persistent storage enabled to review shared files.</source>
+        <translation>Войдите с включённым постоянным хранением, чтобы проверить общие файлы.</translation>
+    </message>
+    <message>
+        <source>The shared user folder is unavailable.</source>
+        <translation>Общая папка пользователя недоступна.</translation>
+    </message>
+    <message>
+        <source>Could not read the shared sync state: %1</source>
+        <translation>Не удалось прочитать состояние синхронизации общей папки: %1</translation>
+    </message>
+    <message>
+        <source>Could not recover the shared sync: %1</source>
+        <translation>Не удалось восстановить синхронизацию общей папки: %1</translation>
+    </message>
+    <message>
+        <source>Only AuroOo placeholders in the shared folder can be opened.</source>
+        <translation>Можно открыть только заглушки AuroOo в общей папке.</translation>
+    </message>
+    <message>
+        <source>Another placeholder is already being opened.</source>
+        <translation>Другая заглушка уже открывается.</translation>
+    </message>
+    <message>
+        <source>Sign in and connect to open the selected placeholder.</source>
+        <translation>Войдите и подключитесь к серверу, чтобы открыть выбранную заглушку.</translation>
+    </message>
+    <message>
+        <source>Could not receive files while the app is running: %1</source>
+        <translation>Не удалось включить приём файлов в работающем приложении: %1</translation>
+    </message>
+    <message>
+        <source>Could not open the placeholder: %1</source>
+        <translation>Не удалось открыть заглушку: %1</translation>
+    </message>
+    <message>
+        <source>The placeholder or server file changed. Review synchronization first.</source>
+        <translation>Заглушка или файл на сервере изменились. Сначала проверьте синхронизацию.</translation>
+    </message>
+    <message>
+        <source>The interrupted download needs manual review.</source>
+        <translation>Прерванную загрузку нужно проверить вручную.</translation>
+    </message>
+    <message>
+        <source>Could not remove the temporary recovery file.</source>
+        <translation>Не удалось удалить временный файл восстановления.</translation>
+    </message>
+    <message>
+        <source>The file versions cannot be verified safely.</source>
+        <translation>Не удалось безопасно проверить версии файла.</translation>
+    </message>
+    <message>
+        <source>The server file changed during download.</source>
+        <translation>Файл на сервере изменился во время загрузки.</translation>
+    </message>
+    <message>
+        <source>Could not safely persist the downloaded file.</source>
+        <translation>Не удалось надёжно сохранить загруженный файл.</translation>
+    </message>
+    <message>
+        <source>Could not open or download the placeholder: %1</source>
+        <translation>Не удалось открыть или загрузить заглушку: %1</translation>
+    </message>
+    <message>
+        <source>The recovery folder is missing or unsafe.</source>
+        <translation>Папка восстановления отсутствует или небезопасна.</translation>
+    </message>
+    <message>
+        <source>The recovery record does not match the saved sync state.</source>
+        <translation>Запись восстановления не соответствует сохранённому состоянию синхронизации.</translation>
+    </message>
+    <message>
+        <source>The interrupted removal needs manual review.</source>
+        <translation>Прерванное удаление требует проверки вручную.</translation>
+    </message>
+    <message>
+        <source>Could not clear the recovery record.</source>
+        <translation>Не удалось удалить запись восстановления.</translation>
+    </message>
+    <message>
+        <source>The local file cannot be verified safely.</source>
+        <translation>Не удалось безопасно проверить локальный файл.</translation>
+    </message>
+    <message>
+        <source>Could not preserve the changed local file.</source>
+        <translation>Не удалось сохранить изменённый локальный файл.</translation>
+    </message>
+    <message>
+        <source>The conflict copy already exists or is unsafe: %1</source>
+        <translation>Копия конфликта уже существует или небезопасна: %1</translation>
+    </message>
+    <message>
+        <source>The placeholder changed after review.</source>
+        <translation>Заглушка изменилась после проверки.</translation>
+    </message>
+    <message>
+        <source>Could not create the recovery folder.</source>
+        <translation>Не удалось создать папку восстановления.</translation>
+    </message>
+    <message>
+        <source>Could not safely persist the recovery folder.</source>
+        <translation>Не удалось надёжно сохранить папку восстановления.</translation>
+    </message>
+    <message>
+        <source>An earlier removal needs recovery first.</source>
+        <translation>Сначала необходимо восстановить предыдущее удаление.</translation>
+    </message>
+    <message>
+        <source>The shared sync folder must not be a symbolic link.</source>
+        <translation>Общая папка синхронизации не должна быть символической ссылкой.</translation>
+    </message>
+    <message>
+        <source>Could not create the shared sync folder: %1</source>
+        <translation>Не удалось создать общую папку синхронизации: %1</translation>
+    </message>
+    <message>
+        <source>The shared sync location is not a directory.</source>
+        <translation>Путь общей синхронизации не является папкой.</translation>
+    </message>
+    <message>
+        <source>Could not open the shared sync folder in Files.</source>
+        <translation>Не удалось открыть общую папку синхронизации в приложении «Файлы».</translation>
+    </message>
+    <message>
+        <source>The shared sync folder is missing. Restore it before syncing.</source>
+        <translation>Общая папка синхронизации отсутствует. Восстановите её перед синхронизацией.</translation>
+    </message>
+    <message>
+        <source>Could not inspect the shared sync folder: %1</source>
+        <translation>Не удалось проверить общую папку синхронизации: %1</translation>
+    </message>
+    <message>
+        <source>Nextcloud returned a duplicate folder.</source>
+        <translation>Nextcloud вернул повторяющуюся папку.</translation>
+    </message>
+    <message>
+        <source>Nextcloud returned a duplicate file or folder.</source>
+        <translation>Nextcloud вернул повторяющийся файл или папку.</translation>
+    </message>
+    <message>
+        <source>Could not inspect folder (HTTP %1).</source>
+        <translation>Не удалось проверить папку (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>The files changed after review. Review the new changes before syncing.</source>
+        <translation>Файлы изменились после просмотра. Перед синхронизацией проверьте изменения заново.</translation>
+    </message>
+    <message>
+        <source>The shared folder has no pending changes.</source>
+        <translation>В общей папке нет ожидающих изменений.</translation>
+    </message>
+    <message>
+        <source>Review the current changes before syncing.</source>
+        <translation>Перед синхронизацией проверьте текущие изменения.</translation>
+    </message>
+    <message>
+        <source>This sync includes changes that cannot yet be applied safely.</source>
+        <translation>Синхронизация содержит изменения, которые пока нельзя безопасно применить.</translation>
+    </message>
+    <message>
+        <source>Shared sync stopped: %1</source>
+        <translation>Синхронизация общей папки остановлена: %1</translation>
+    </message>
+    <message>
+        <source>Reviewed changes were applied. Check again for newer changes.</source>
+        <translation>Проверенные изменения применены. Выполните проверку повторно, чтобы найти новые изменения.</translation>
+    </message>
+    <message>
+        <source>Changes were applied, but sync status could not be saved.</source>
+        <translation>Изменения применены, но сохранить состояние синхронизации не удалось.</translation>
+    </message>
+    <message>
+        <source>The file is larger than the automatic download limit.</source>
+        <translation>Размер файла превышает предел для автоматического скачивания.</translation>
+    </message>
+    <message>
+        <source>Could not create the remote folder (HTTP %1).</source>
+        <translation>Не удалось создать папку на сервере (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>Could not prepare the local file for upload.</source>
+        <translation>Не удалось подготовить локальный файл к отправке.</translation>
+    </message>
+    <message>
+        <source>The server file cannot be verified safely.</source>
+        <translation>Не удалось безопасно проверить файл на сервере.</translation>
+    </message>
+    <message>
+        <source>The upload completed, but the server did not return a usable version. Review the file again.</source>
+        <translation>Файл отправлен, но сервер не вернул подходящий идентификатор версии. Проверьте файл заново.</translation>
+    </message>
+    <message>
+        <source>Could not delete the server file (HTTP %1).</source>
+        <translation>Не удалось удалить файл с сервера (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>The server folder is not empty or could not be verified. Review the changes again.</source>
+        <translation>Папка на сервере не пуста или её не удалось проверить. Просмотрите изменения заново.</translation>
+    </message>
+    <message>
+        <source>Could not delete the server folder (HTTP %1).</source>
+        <translation>Не удалось удалить папку с сервера (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>Background check failed.</source>
+        <translation>Фоновая проверка не удалась.</translation>
+    </message>
+    <message>
+        <source>The background check reached its time limit.</source>
+        <translation>Истекло время, отведённое на фоновую проверку.</translation>
+    </message>
+    <message>
+        <source>The background check status could not be read.</source>
+        <translation>Не удалось прочитать состояние фоновой проверки.</translation>
+    </message>
+    <message>
+        <source>Background check failed: %1</source>
+        <translation>Фоновая проверка не удалась: %1</translation>
+    </message>
+    <message>
+        <source>Changes detected: %1. Review them before syncing. Checked: %2.</source>
+        <translation>Найдено изменений: %1. Проверьте их перед синхронизацией. Время проверки: %2.</translation>
+    </message>
+    <message>
+        <source>Background check found no changes. Checked: %1.</source>
+        <translation>Фоновая проверка не обнаружила изменений. Время проверки: %1.</translation>
+    </message>
+    <message>
         <source>No verified saved copy is available for this file. Connect to open it.</source>
         <translation>Проверенная сохранённая копия файла недоступна. Подключитесь, чтобы открыть его.</translation>
     </message>
     <message>
         <source>Could not connect. No verified saved copy is available for this file.</source>
         <translation>Не удалось подключиться. Проверенная сохранённая копия файла недоступна.</translation>
-    </message>
-    <message>
-        <source>Opened a saved copy. It may be older than the server version.</source>
-        <translation>Открыта сохранённая копия. Она может быть старее версии на сервере.</translation>
     </message>
     <message>
         <source>Restoring sign-in. Showing saved folders.</source>
@@ -662,10 +1153,6 @@
     <message>
         <source>Nextcloud returned HTTP %1 while downloading %2.</source>
         <translation>Nextcloud вернул HTTP %1 при скачивании %2.</translation>
-    </message>
-    <message>
-        <source>Could not write the downloaded file to the private cache.</source>
-        <translation>Не удалось записать скачанный файл в приватный кэш.</translation>
     </message>
     <message>
         <source>Could not finish saving the downloaded file.</source>

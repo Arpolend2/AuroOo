@@ -1,10 +1,12 @@
 #include "nextcloudclient.h"
+#include "sharedsnapshot.h"
 #include "tokenstore.h"
 #include "webdavparser.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDataStream>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusError>
@@ -28,10 +30,13 @@
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QXmlStreamReader>
 
 #include <auroraapp.h>
@@ -80,6 +85,65 @@ bool safeFileSuffix(const QString &name, QString *suffix)
     }
     *suffix = candidate.toLower();
     return true;
+}
+
+bool removeLegacyFileCache(const QString &root, QString *failure)
+{
+    const int rootFd = ::open(QFile::encodeName(root).constData(),
+                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rootFd < 0) {
+        *failure = NextcloudClient::tr("Could not safely open the old file cache.");
+        return false;
+    }
+    bool ok = true;
+    for (const char *name : {"files", "opened"}) {
+        const int fd = ::openat(rootFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno == ENOENT)
+                continue;
+            ok = false;
+            break;
+        }
+        DIR *directory = ::fdopendir(fd);
+        if (!directory) {
+            ::close(fd);
+            ok = false;
+            break;
+        }
+        errno = 0;
+        while (dirent *entry = ::readdir(directory)) {
+            const QByteArray filename(entry->d_name);
+            if (filename == "." || filename == "..")
+                continue;
+            struct stat info;
+            if (::fstatat(fd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0
+                || (!S_ISREG(info.st_mode) && !S_ISLNK(info.st_mode))
+                || ::unlinkat(fd, entry->d_name, 0) != 0) {
+                ok = false;
+                break;
+            }
+            errno = 0;
+        }
+        if (errno != 0 || ::fsync(fd) != 0)
+            ok = false;
+        ::closedir(directory);
+        if (!ok)
+            break;
+    }
+    if (ok) {
+        for (const char *name : {"manifest.json", "opened.json"}) {
+            if (::unlinkat(rootFd, name, 0) != 0 && errno != ENOENT) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && ::fsync(rootFd) != 0)
+            ok = false;
+    }
+    ::close(rootFd);
+    if (!ok)
+        *failure = NextcloudClient::tr("Could not remove the old private file cache safely.");
+    return ok;
 }
 
 QVariantMap jsonObjectToVariantMap(const QJsonObject &object)
@@ -153,6 +217,32 @@ bool isConnectionFailure(QNetworkReply::NetworkError error)
         || error == QNetworkReply::NetworkSessionFailedError;
 }
 
+QString sharedActionName(SyncPlanner::Action action)
+{
+    switch (action) {
+    case SyncPlanner::CreatePlaceholder: return QStringLiteral("create-placeholder");
+    case SyncPlanner::CreatePinnedPlaceholder: return QStringLiteral("download-pinned");
+    case SyncPlanner::AdoptPlaceholder: return QStringLiteral("adopt-placeholder");
+    case SyncPlanner::UpdatePlaceholder: return QStringLiteral("update-placeholder");
+    case SyncPlanner::Download: return QStringLiteral("download");
+    case SyncPlanner::Upload: return QStringLiteral("upload");
+    case SyncPlanner::DeleteLocal: return QStringLiteral("delete-local");
+    case SyncPlanner::DeleteRemote: return QStringLiteral("delete-remote");
+    case SyncPlanner::RemoveMissingRecord: return QStringLiteral("remove-missing-record");
+    case SyncPlanner::RestoreRemoteAfterConflict: return QStringLiteral("restore-remote-conflict");
+    case SyncPlanner::RestoreLocalAfterConflict: return QStringLiteral("restore-local-conflict");
+    case SyncPlanner::PreserveBothAfterConflict: return QStringLiteral("preserve-both-conflict");
+    case SyncPlanner::Conflict: return QStringLiteral("conflict");
+    case SyncPlanner::CreateLocalDirectory: return QStringLiteral("create-local-directory");
+    case SyncPlanner::AdoptDirectory: return QStringLiteral("adopt-directory");
+    case SyncPlanner::CreateRemoteDirectory: return QStringLiteral("create-remote-directory");
+    case SyncPlanner::DeleteLocalDirectory: return QStringLiteral("delete-local-directory");
+    case SyncPlanner::DeleteRemoteDirectory: return QStringLiteral("delete-remote-directory");
+    case SyncPlanner::RemoveMissingDirectoryRecord: return QStringLiteral("remove-missing-directory-record");
+    }
+    return QString();
+}
+
 } // namespace
 
 NextcloudClient::NextcloudClient(QObject *parent, QNetworkAccessManager *network)
@@ -160,7 +250,6 @@ NextcloudClient::NextcloudClient(QObject *parent, QNetworkAccessManager *network
       m_network(network ? network : new QNetworkAccessManager(this)),
       m_backgroundTask(QStringLiteral("NextcloudSync"), this),
       m_requestId(0),
-      m_syncPinRevision(0),
       m_busy(false),
       m_authenticated(false),
       m_restoreOffline(false),
@@ -182,17 +271,29 @@ NextcloudClient::NextcloudClient(QObject *parent, QNetworkAccessManager *network
 {
     m_cacheRoot = QDir(Aurora::Application::filesDir(false).path())
         .filePath(QStringLiteral("NextcloudFiles"));
+    const QString publicDir = QStandardPaths::writableLocation(
+        QStandardPaths::GenericDataLocation);
+    if (!publicDir.isEmpty())
+        m_sharedRoot = QDir(publicDir).filePath(QStringLiteral("AuroOo"));
     m_backgroundSyncDeadline.setSingleShot(true);
     connect(&m_backgroundSyncDeadline, &QTimer::timeout,
             this, &NextcloudClient::backgroundSyncTimedOut);
     m_pinReconcileTimer.setSingleShot(true);
     connect(&m_pinReconcileTimer, &QTimer::timeout, this, [this]() {
-        if (onlineReady() && m_persistentFeaturesAvailable && !m_syncing)
-            startSync();
+        if (onlineReady() && m_persistentFeaturesAvailable && !m_syncing) {
+            if (m_sharedScanBusy || m_sharedApplyPending)
+                m_pinReconcileTimer.start(1000);
+            else
+                previewSharedSync();
+        }
     });
     m_reconnectTimer.setSingleShot(true);
     m_reconnectTimer.setInterval(60000);
     connect(&m_reconnectTimer, &QTimer::timeout, this, &NextcloudClient::retryConnection);
+    connect(this, &NextcloudClient::onlineReadyChanged, this, [this]() {
+        if (onlineReady() && !m_pendingOpenUri.isEmpty())
+            QTimer::singleShot(0, this, &NextcloudClient::startPendingPlaceholder);
+    });
     m_backgroundProgressTimer.setInterval(1000);
     connect(&m_backgroundProgressTimer, &QTimer::timeout,
             this, &NextcloudClient::readBackgroundProgress);
@@ -203,9 +304,9 @@ NextcloudClient::NextcloudClient(QObject *parent, QNetworkAccessManager *network
         }
         updateBackgroundTaskState(state);
         if (state == RuntimeManager::Task::NotRunning
-            && onlineReady() && !m_isBackgroundSync && !pinMap().isEmpty())
+            && onlineReady() && !m_isBackgroundSync)
             configureBackgroundTask();
-        if (!m_authenticated || !m_persistentFeaturesAvailable || pinMap().isEmpty()
+        if (!m_authenticated || !m_persistentFeaturesAvailable
             || (state != RuntimeManager::Task::Waiting
                 && state != RuntimeManager::Task::Running)) {
             return;
@@ -415,6 +516,36 @@ void NextcloudClient::requestCoverUpload()
 {
     if (m_authenticated && requireOnline() && !m_fileOperationInProgress)
         emit coverUploadRequested();
+}
+
+void NextcloudClient::openSharedSyncFolder()
+{
+    if (m_sharedRoot.isEmpty() || !QDir::isAbsolutePath(m_sharedRoot)) {
+        setErrorMessage(tr("The shared user folder is unavailable."));
+        return;
+    }
+
+    QFileInfo root(m_sharedRoot);
+    if (root.isSymLink()) {
+        setErrorMessage(tr("The shared sync folder must not be a symbolic link."));
+        return;
+    }
+    if (!root.exists()) {
+        QString failure;
+        if (!SharedSnapshot::createDirectory(root.absolutePath(), root.fileName(), &failure)) {
+            setErrorMessage(tr("Could not create the shared sync folder: %1").arg(failure));
+            return;
+        }
+        root.refresh();
+    }
+    if (!root.isDir()) {
+        setErrorMessage(tr("The shared sync location is not a directory."));
+        return;
+    }
+
+    setErrorMessage(QString());
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(root.absoluteFilePath())))
+        setErrorMessage(tr("Could not open the shared sync folder in Files."));
 }
 
 QVariantList NextcloudClient::filesForPath(const QString &path) const
@@ -665,11 +796,10 @@ void NextcloudClient::authenticate(const QString &serverAddress,
     if (!resuming)
         setSessionNotice(QString());
     if (!resumeExisting) {
+        m_openAfterReviewPath.clear();
         m_accountId.clear();
         m_directoryCache.clear();
         m_cachedDirectories = QJsonObject();
-        m_manifest = QJsonObject();
-        m_openManifest = QJsonObject();
     }
     m_activeDownloads.clear();
     m_downloadProgress.clear();
@@ -826,7 +956,8 @@ void NextcloudClient::authenticate(const QString &serverAddress,
                 }
                 m_collectionUrl = resolvedCollection;
                 if (!(m_resuming && m_offlineLoginAllowed) && !selectAccount()) {
-                    finishLogin(false, tr("Could not open private account storage."));
+                    finishLogin(false, m_errorMessage.isEmpty()
+                                ? tr("Could not open private account storage.") : m_errorMessage);
                     return;
                 }
                 loadLoginRoot();
@@ -928,8 +1059,9 @@ void NextcloudClient::finishLogin(bool success, const QString &failure)
     if (m_resuming)
         emit listingRefreshRequested();
     if (m_persistentFeaturesAvailable) {
-        if (!pinMap().isEmpty())
-            configureBackgroundTask();
+        configureBackgroundTask();
+        readBackgroundSharedStatus();
+        emit sharedScanChanged();
         if (QSettings().value(accountSetting(QStringLiteral("offline/pinsDirty")),
                               false).toBool())
             queuePinReconciliation();
@@ -973,6 +1105,25 @@ void NextcloudClient::logout()
         }
     }
     ++m_requestId;
+    m_sharedScanBusy = false;
+    m_sharedChanges.clear();
+    m_sharedPlan.clear();
+    m_sharedScanDirectories.clear();
+    m_sharedApplyPending = false;
+    m_placeholderOpening = false;
+    m_placeholderSelected.clear();
+    m_pendingOpenUri = QUrl();
+    m_sharedRemoteDirectoryQueue.clear();
+    m_sharedUploadQueue.clear();
+    m_sharedDeleteQueue.clear();
+    m_sharedRemoteDirectoryDeleteQueue.clear();
+    m_sharedDownloadQueue.clear();
+    m_sharedLocalDeleteQueue.clear();
+    m_sharedLocalDirectoryDeleteQueue.clear();
+    m_sharedApplyLock.reset();
+    m_sharedReviewFingerprint.clear();
+    m_openAfterReviewPath.clear();
+    emit sharedScanChanged();
     m_reconnectTimer.stop();
     m_pinReconcileTimer.stop();
     const QList<QNetworkReply *> replies = m_replies;
@@ -1005,9 +1156,7 @@ void NextcloudClient::logout()
     m_accountId.clear();
     m_directoryCache.clear();
     m_cachedDirectories = QJsonObject();
-    m_manifest = QJsonObject();
     m_lastConnection = QDateTime();
-    m_openManifest = QJsonObject();
     m_activeDownloads.clear();
     m_downloadProgress.clear();
     emit downloadProgressChanged();
@@ -1022,10 +1171,6 @@ void NextcloudClient::logout()
     setSecureStorageWarning(QString());
     setBusy(false);
     setSyncing(false);
-    m_syncLock.reset();
-    m_syncDirectories.clear();
-    m_syncFiles.clear();
-    m_syncDirectoryListings.clear();
     setAuthenticated(false);
     setServerConnected(false);
     QSettings legacySettings;
@@ -1330,31 +1475,9 @@ bool NextcloudClient::removeLocalPathData(const QString &path)
         return false;
     }
 
-    const QJsonObject oldManifest = m_manifest;
-    const QJsonObject oldOpenManifest = m_openManifest;
     const QJsonObject oldDirectories = m_cachedDirectories;
     QVariantMap pins = pinMap();
     const QVariantMap oldPins = pins;
-    QStringList localFiles;
-
-    for (const QString &key : m_manifest.keys()) {
-        if (!pathIsWithin(key, path))
-            continue;
-        const QString relative = m_manifest.value(key).toObject()
-            .value(QStringLiteral("cache")).toString();
-        if (!relative.isEmpty() && QFileInfo(relative).fileName() == relative)
-            localFiles.append(QDir(m_cacheRoot).filePath(
-                QStringLiteral("files/") + relative));
-        m_manifest.remove(key);
-    }
-    for (const QString &key : m_openManifest.keys()) {
-        if (!pathIsWithin(key, path))
-            continue;
-        localFiles.append(QDir(m_cacheRoot).filePath(
-            QStringLiteral("opened/") + QFileInfo(
-                cachePath(key, QFileInfo(key).fileName())).fileName()));
-        m_openManifest.remove(key);
-    }
     for (const QString &key : m_cachedDirectories.keys()) {
         if (pathIsWithin(key, path)) {
             m_cachedDirectories.remove(key);
@@ -1380,7 +1503,7 @@ bool NextcloudClient::removeLocalPathData(const QString &path)
 
     QSettings settings;
     const bool pinsChanged = pins != oldPins;
-    bool saved = saveManifest() && saveOpenManifest() && saveDirectoryCache();
+    bool saved = saveDirectoryCache();
     if (saved && pinsChanged) {
         settings.setValue(accountSetting(QStringLiteral("offline/pins")), pins);
         const quint64 revision = settings.value(
@@ -1391,28 +1514,15 @@ bool NextcloudClient::removeLocalPathData(const QString &path)
         saved = settings.status() == QSettings::NoError;
     }
     if (!saved) {
-        m_manifest = oldManifest;
-        m_openManifest = oldOpenManifest;
         m_cachedDirectories = oldDirectories;
         m_directoryCache = jsonObjectToVariantMap(oldDirectories);
         settings.setValue(accountSetting(QStringLiteral("offline/pins")), oldPins);
         settings.sync();
-        saveManifest();
-        saveOpenManifest();
         saveDirectoryCache();
         setErrorMessage(tr("Local offline indexes could not be updated after deletion."));
         return false;
     }
 
-    bool removed = true;
-    for (const QString &localPath : localFiles) {
-        if (QFileInfo::exists(localPath) && !QFile::remove(localPath))
-            removed = false;
-    }
-    if (!removed) {
-        setErrorMessage(tr("The item was deleted, but some cached copies could not be removed."));
-        return false;
-    }
     return true;
 }
 
@@ -1425,30 +1535,9 @@ bool NextcloudClient::renameLocalPathData(const QString &path,
         return false;
     }
 
-    const QJsonObject oldManifest = m_manifest;
-    const QJsonObject oldOpenManifest = m_openManifest;
     const QJsonObject oldDirectories = m_cachedDirectories;
     QVariantMap pins = pinMap();
     const QVariantMap oldPins = pins;
-    QStringList openedFiles;
-    QJsonObject renamedManifest;
-    for (auto it = m_manifest.constBegin(); it != m_manifest.constEnd(); ++it) {
-        const QString key = it.key();
-        if (pathIsWithin(key, path))
-            renamedManifest.insert(newPath + key.mid(path.size()), it.value());
-        else
-            renamedManifest.insert(key, it.value());
-    }
-    QJsonObject renamedOpenManifest;
-    for (auto it = m_openManifest.constBegin(); it != m_openManifest.constEnd(); ++it) {
-        if (pathIsWithin(it.key(), path)) {
-            openedFiles.append(QDir(m_cacheRoot).filePath(
-                QStringLiteral("opened/") + QFileInfo(
-                    cachePath(it.key(), QFileInfo(it.key()).fileName())).fileName()));
-        } else {
-            renamedOpenManifest.insert(it.key(), it.value());
-        }
-    }
     QJsonObject renamedDirectories;
     for (auto it = m_cachedDirectories.constBegin();
          it != m_cachedDirectories.constEnd(); ++it) {
@@ -1468,8 +1557,6 @@ bool NextcloudClient::renameLocalPathData(const QString &path,
         }
         renamedDirectories.insert(it.key(), entries);
     }
-    m_manifest = renamedManifest;
-    m_openManifest = renamedOpenManifest;
     m_cachedDirectories = renamedDirectories;
     m_directoryCache = jsonObjectToVariantMap(renamedDirectories);
     QVariantMap renamedPins;
@@ -1481,7 +1568,7 @@ bool NextcloudClient::renameLocalPathData(const QString &path,
 
     QSettings settings;
     const bool pinsChanged = renamedPins != oldPins;
-    bool saved = saveManifest() && saveOpenManifest() && saveDirectoryCache();
+    bool saved = saveDirectoryCache();
     if (saved && pinsChanged) {
         settings.setValue(accountSetting(QStringLiteral("offline/pins")), renamedPins);
         const quint64 revision = settings.value(
@@ -1492,21 +1579,13 @@ bool NextcloudClient::renameLocalPathData(const QString &path,
         saved = settings.status() == QSettings::NoError;
     }
     if (!saved) {
-        m_manifest = oldManifest;
-        m_openManifest = oldOpenManifest;
         m_cachedDirectories = oldDirectories;
         m_directoryCache = jsonObjectToVariantMap(oldDirectories);
         settings.setValue(accountSetting(QStringLiteral("offline/pins")), oldPins);
         settings.sync();
-        saveManifest();
-        saveOpenManifest();
         saveDirectoryCache();
         setErrorMessage(tr("Local offline indexes could not be updated after rename."));
         return false;
-    }
-    for (const QString &localPath : openedFiles) {
-        if (QFileInfo::exists(localPath))
-            QFile::remove(localPath);
     }
     return true;
 }
@@ -1527,24 +1606,65 @@ void NextcloudClient::queuePinReconciliation()
 
 void NextcloudClient::openFile(const QString &path, const QString &name)
 {
+    Q_UNUSED(name)
     if (!m_authenticated)
         return;
+    if (!safeRelativePath(path)) {
+        setErrorMessage(tr("The file or folder path is invalid."));
+        return;
+    }
     if (m_activeDownloads.contains(path)) {
         setErrorMessage(tr("This file is already being downloaded."));
         return;
     }
-    if (isPinned(path) && cachedFileIsCurrent(path)) {
-        openLocalFile(cachedFilePath(path));
+    bool found = false;
+    if (!openAvailableSharedFile(path, &found) || found)
         return;
-    }
-    if (!onlineReady() && !isPinned(path)) {
-        if (!openCachedUnpinnedFile(path, name))
-            setErrorMessage(tr("No verified saved copy is available for this file. Connect to open it."));
-        return;
-    }
     if (!requireOnline())
         return;
-    openRemoteFile(path, name);
+    m_openAfterReviewPath = path;
+    previewSharedSync();
+    if (!m_sharedScanBusy)
+        m_openAfterReviewPath.clear();
+}
+
+bool NextcloudClient::openAvailableSharedFile(const QString &path, bool *found)
+{
+    *found = false;
+    SharedState::State state;
+    QString error;
+    const SharedState::LoadResult loaded = SharedState::load(
+        QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+        m_accountId, &state, &error);
+    if (loaded == SharedState::Invalid) {
+        setErrorMessage(tr("Could not read the shared sync state: %1").arg(error));
+        return false;
+    }
+    if (!state.files.contains(path))
+        return true;
+    QMap<QString, SyncPlanner::Local> files;
+    QSet<QString> directories;
+    if (!SharedSnapshot::scan(m_sharedRoot, m_accountId, &files, &directories, &error)) {
+        setErrorMessage(tr("Could not inspect the shared sync folder: %1").arg(error));
+        return false;
+    }
+    const SyncPlanner::Local local = files.value(path);
+    if (local.kind == SyncPlanner::File) {
+        if (!SharedSnapshot::copyVerifiedFile(m_sharedRoot, path, local.hash, nullptr, &error)) {
+            setErrorMessage(error);
+            return false;
+        }
+        *found = true;
+        return openLocalFile(QDir(m_sharedRoot).filePath(path));
+    }
+    if (local.kind == SyncPlanner::Placeholder) {
+        if (!requireOnline())
+            return false;
+        *found = true;
+        requestOpenUri(QUrl::fromLocalFile(
+            QDir(m_sharedRoot).filePath(path + QStringLiteral(".aurooo"))));
+    }
+    return true;
 }
 
 bool NextcloudClient::copyToDownloads(const QString &source, const QString &name,
@@ -1623,14 +1743,8 @@ void NextcloudClient::downloadToDevice(const QString &path)
             setSyncStatus(tr("Saved a copy to Downloads: %1").arg(QFileInfo(result).fileName()));
         }
     };
-    if (isPinned(path) && cachedFileIsCurrent(path)) {
-        saveCopy(cachedFilePath(path));
-        return;
-    }
-    if (!requireOnline())
-        return;
     if (!QDir().mkpath(m_cacheRoot)) {
-        setErrorMessage(tr("Could not create the app's private file cache."));
+        setErrorMessage(tr("Could not create temporary storage."));
         return;
     }
     QSharedPointer<QTemporaryFile> temporary(new QTemporaryFile(
@@ -1640,7 +1754,38 @@ void NextcloudClient::downloadToDevice(const QString &path)
         return;
     }
     const QString target = temporary->fileName();
+    SharedState::State state;
+    QString error;
+    const SharedState::LoadResult loaded = SharedState::load(
+        QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+        m_accountId, &state, &error);
+    if (loaded == SharedState::Invalid) {
+        setErrorMessage(tr("Could not read the shared sync state: %1").arg(error));
+        return;
+    }
+    if (state.files.contains(path)) {
+        QMap<QString, SyncPlanner::Local> files;
+        QSet<QString> directories;
+        if (!SharedSnapshot::scan(m_sharedRoot, m_accountId, &files, &directories, &error)) {
+            setErrorMessage(tr("Could not inspect the shared sync folder: %1").arg(error));
+            return;
+        }
+        const SyncPlanner::Local local = files.value(path);
+        if (local.kind == SyncPlanner::File) {
+            if (!SharedSnapshot::copyVerifiedFile(m_sharedRoot, path, local.hash,
+                                                  temporary.data(), &error)
+                || !temporary->flush()) {
+                setErrorMessage(error.isEmpty() ? tr("Could not create a temporary copy.") : error);
+                return;
+            }
+            temporary->close();
+            saveCopy(target);
+            return;
+        }
+    }
     temporary->close();
+    if (!requireOnline())
+        return;
     downloadFile(path, name, target, QByteArray(),
                  [this, temporary, target, saveCopy](bool success, const QString &failure,
                                                      bool, const QByteArray &, bool) {
@@ -1688,7 +1833,7 @@ void NextcloudClient::uploadFile(const QString &directory, const QUrl &fileUrl)
     }
     if (!QDir().mkpath(m_cacheRoot)) {
         delete input;
-        setErrorMessage(tr("Could not create the app's private file cache."));
+        setErrorMessage(tr("Could not create private account storage."));
         return;
     }
     m_mutationLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
@@ -1760,81 +1905,6 @@ void NextcloudClient::uploadFile(const QString &directory, const QUrl &fileUrl)
     });
 }
 
-void NextcloudClient::openRemoteFile(const QString &path, const QString &name)
-{
-    bool pinned = isPinned(path);
-    QSharedPointer<QLockFile> cacheLock;
-    if (pinned) {
-        cacheLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
-        if (!cacheLock->tryLock()) {
-            cacheLock.clear();
-            pinned = false;
-        }
-    }
-    QString target;
-    if (pinned) {
-        target = cachePath(path, name);
-    } else {
-        target = openedCachePath(path, name);
-    }
-
-    const QJsonObject cached = m_openManifest.value(path).toObject();
-    QByteArray ifNoneMatch;
-    if (!pinned && !cached.value(QStringLiteral("sha256")).toString().isEmpty()
-        && fileHash(target) == cached.value(QStringLiteral("sha256")).toString())
-        ifNoneMatch = cached.value(QStringLiteral("etag")).toString().toUtf8();
-    if (ifNoneMatch.startsWith("W/"))
-        ifNoneMatch.clear();
-    downloadFile(path, name, target, ifNoneMatch,
-                 [this, path, name, pinned, target, cached, cacheLock](bool success,
-                     const QString &failure, bool notModified, const QByteArray &etag,
-                     bool connectionFailure) {
-        if (!success) {
-            if (connectionFailure && !isPinned(path)) {
-                if (!openCachedUnpinnedFile(path, name))
-                    setErrorMessage(tr("Could not connect. No verified saved copy is available for this file."));
-            } else {
-                setErrorMessage(failure);
-            }
-            return;
-        }
-        if (notModified && fileHash(target) != cached.value(QStringLiteral("sha256")).toString()) {
-            openRemoteFile(path, name);
-            return;
-        }
-        if (pinned) {
-            SyncItem item;
-            item.path = path;
-            item.name = name;
-            item.etag.clear();
-            item.modified.clear();
-            item.size = QFileInfo(target).size();
-            item.isDirectory = false;
-            updateManifestEntry(item, target, fileHash(target));
-            if (!saveManifest()) {
-                setErrorMessage(tr("The offline file index could not be saved."));
-                return;
-            }
-        } else if (!notModified) {
-            const QString hash = fileHash(target);
-            if (hash.isEmpty()) {
-                setErrorMessage(tr("The downloaded file could not be verified in the private cache."));
-                return;
-            }
-            QJsonObject entry;
-            entry.insert(QStringLiteral("etag"), QString::fromUtf8(etag));
-            entry.insert(QStringLiteral("sha256"), hash);
-            m_openManifest.insert(path, entry);
-            if (!saveOpenManifest()) {
-                m_openManifest.remove(path);
-                setErrorMessage(tr("The opened-file cache index could not be saved."));
-                return;
-            }
-        }
-        openLocalFile(target);
-    });
-}
-
 bool NextcloudClient::openLocalFile(const QString &path)
 {
     if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
@@ -1843,6 +1913,1303 @@ bool NextcloudClient::openLocalFile(const QString &path)
     }
     setErrorMessage(QString());
     return true;
+}
+
+bool NextcloudClient::sharedScanBusy() const
+{
+    return m_sharedScanBusy || m_sharedApplyPending;
+}
+
+QVariantList NextcloudClient::sharedSyncChanges() const
+{
+    return m_sharedChanges;
+}
+
+QString NextcloudClient::sharedLastSync() const
+{
+    if (m_accountId.isEmpty())
+        return QString();
+    return QSettings().value(accountSetting(QStringLiteral("shared/lastApplied"))).toString();
+}
+
+void NextcloudClient::previewSharedSync()
+{
+    if (m_sharedApplyPending) {
+        setErrorMessage(tr("Another file operation is already in progress."));
+        return;
+    }
+    beginSharedScan();
+}
+
+void NextcloudClient::requestOpenUri(const QUrl &uri)
+{
+    if (!uri.isValid() || !uri.isLocalFile() || uri.hasQuery() || uri.hasFragment()
+        || !uri.host().isEmpty() || !QDir::isAbsolutePath(uri.toLocalFile())
+        || !uri.toLocalFile().endsWith(QStringLiteral(".aurooo"))) {
+        setErrorMessage(tr("Only AuroOo placeholders in the shared folder can be opened."));
+        return;
+    }
+    if (!m_pendingOpenUri.isEmpty() || m_placeholderOpening) {
+        setErrorMessage(tr("Another placeholder is already being opened."));
+        return;
+    }
+    m_pendingOpenUri = uri;
+    if (onlineReady())
+        startPendingPlaceholder();
+    else
+        setSessionNotice(tr("Sign in and connect to open the selected placeholder."));
+}
+
+void NextcloudClient::reportIntentServiceError(const QString &detail)
+{
+    setErrorMessage(tr("Could not receive files while the app is running: %1").arg(detail));
+}
+
+void NextcloudClient::startPendingPlaceholder()
+{
+    if (m_pendingOpenUri.isEmpty() || !onlineReady())
+        return;
+    const QUrl uri = m_pendingOpenUri;
+    m_pendingOpenUri = QUrl();
+    if (m_sharedScanBusy || m_sharedApplyPending || m_syncing
+        || m_fileOperationInProgress || m_backgroundSyncing || m_accountId.isEmpty()) {
+        setErrorMessage(tr("Another file operation is already in progress."));
+        return;
+    }
+    QString path;
+    QByteArray hash;
+    QString failure;
+    if (!SharedSnapshot::resolvePlaceholder(m_sharedRoot, m_accountId, uri.toLocalFile(),
+                                             &path, &hash, &failure)) {
+        setErrorMessage(tr("Could not open the placeholder: %1").arg(failure));
+        return;
+    }
+    m_sharedApplyLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
+    if (!m_sharedApplyLock->tryLock()) {
+        m_sharedApplyLock.reset();
+        setErrorMessage(tr("Another file operation is already in progress."));
+        return;
+    }
+    m_placeholderSelected = path;
+    m_placeholderOpening = true;
+    beginSharedScan();
+    if (!m_sharedScanBusy && m_placeholderOpening) {
+        m_placeholderOpening = false;
+        m_placeholderSelected.clear();
+        m_sharedApplyLock.reset();
+    }
+}
+
+void NextcloudClient::beginSharedScan()
+{
+    if (!requireOnline())
+        return;
+    if (!m_persistentFeaturesAvailable || m_accountId.isEmpty()) {
+        setErrorMessage(tr("Sign in with persistent storage enabled to review shared files."));
+        return;
+    }
+    if (m_sharedScanBusy || m_syncing || m_fileOperationInProgress || m_backgroundSyncing) {
+        setErrorMessage(tr("Another file operation is already in progress."));
+        return;
+    }
+    if (m_sharedRoot.isEmpty()) {
+        setErrorMessage(tr("The shared user folder is unavailable."));
+        return;
+    }
+    m_sharedChanges.clear();
+    m_sharedPlan.clear();
+    m_sharedRemoteFiles.clear();
+    m_sharedRemoteDirectories.clear();
+    m_sharedLocalFiles.clear();
+    m_sharedLocalDirectories.clear();
+    m_sharedScanDirectories.clear();
+    m_sharedVisitedDirectories.clear();
+    m_sharedBase = SharedState::State();
+    const QString journalPath = QDir(m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+    QScopedPointer<QLockFile> recoveryLock;
+    const QFileInfo journalInfo(journalPath);
+    if ((journalInfo.exists() || journalInfo.isSymLink()) && !m_sharedApplyLock) {
+        recoveryLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
+        if (!recoveryLock->tryLock()) {
+            setErrorMessage(tr("Another file operation is already in progress."));
+            emit sharedScanChanged();
+            return;
+        }
+    }
+    QString failure;
+    const SharedState::LoadResult loaded = SharedState::load(
+        QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+        m_accountId, &m_sharedBase, &failure);
+    if (loaded == SharedState::Invalid) {
+        setErrorMessage(tr("Could not read the shared sync state: %1").arg(failure));
+        emit sharedScanChanged();
+        return;
+    }
+    const QFileInfo root(m_sharedRoot);
+    if (root.isSymLink()) {
+        setErrorMessage(tr("The shared sync folder must not be a symbolic link."));
+        emit sharedScanChanged();
+        return;
+    }
+    if (!root.exists() && loaded == SharedState::Loaded) {
+        setErrorMessage(tr("The shared sync folder is missing. Restore it before syncing."));
+        emit sharedScanChanged();
+        return;
+    }
+    if (!recoverSharedRemoval(&failure)) {
+        setErrorMessage(tr("Could not recover the shared sync: %1").arg(failure));
+        emit sharedScanChanged();
+        return;
+    }
+    if (root.exists()
+        && !SharedSnapshot::scan(m_sharedRoot, m_accountId,
+                                 &m_sharedLocalFiles, &m_sharedLocalDirectories, &failure)) {
+        setErrorMessage(tr("Could not inspect the shared sync folder: %1").arg(failure));
+        emit sharedScanChanged();
+        return;
+    }
+    m_sharedScanBusy = true;
+    setErrorMessage(QString());
+    m_sharedScanDirectories.enqueue(QString());
+    emit sharedScanChanged();
+    scanNextSharedDirectory();
+}
+
+void NextcloudClient::scanNextSharedDirectory()
+{
+    if (!m_sharedScanBusy)
+        return;
+    if (m_sharedScanDirectories.isEmpty()) {
+        finishSharedScan();
+        return;
+    }
+    const QString directory = m_sharedScanDirectories.dequeue();
+    if (m_sharedVisitedDirectories.contains(directory)) {
+        finishSharedScan(tr("Nextcloud returned a duplicate folder."));
+        return;
+    }
+    m_sharedVisitedDirectories.insert(directory);
+    sendRequest(remoteUrl(directory, true), "PROPFIND", kListingBody, "1",
+                [this, directory](QNetworkReply *reply) {
+        if (!m_sharedScanBusy)
+            return;
+        const int status = reply->attribute(
+            QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if ((status != 200 && status != 207)
+            || reply->error() != QNetworkReply::NoError) {
+            finishSharedScan(status > 0
+                ? tr("Could not inspect folder (HTTP %1).").arg(status)
+                : reply->errorString());
+            return;
+        }
+        QVariantList entries;
+        QString failure;
+        if (!parseFiles(reply->readAll(), directory, &entries, &failure, true)) {
+            finishSharedScan(failure);
+            return;
+        }
+        for (const QVariant &value : entries) {
+            const QVariantMap entry = value.toMap();
+            const QString path = entry.value(QStringLiteral("path")).toString();
+            if (m_sharedRemoteFiles.contains(path)
+                || m_sharedRemoteDirectories.contains(path)) {
+                finishSharedScan(tr("Nextcloud returned a duplicate file or folder."));
+                return;
+            }
+            SyncPlanner::Remote remote;
+            remote.etag = entry.value(QStringLiteral("etag")).toString().toUtf8();
+            remote.size = entry.value(QStringLiteral("size")).toULongLong();
+            remote.sizeKnown = entry.value(QStringLiteral("sizeKnown")).toBool();
+            if (entry.value(QStringLiteral("isDirectory")).toBool()) {
+                m_sharedRemoteDirectories.insert(path, remote);
+                m_sharedScanDirectories.enqueue(path);
+            } else {
+                m_sharedRemoteFiles.insert(path, remote);
+            }
+        }
+        QTimer::singleShot(0, this, &NextcloudClient::scanNextSharedDirectory);
+    });
+}
+
+void NextcloudClient::finishSharedScan(const QString &failure)
+{
+    if (!m_sharedScanBusy)
+        return;
+    m_sharedScanBusy = false;
+    if (!failure.isEmpty()) {
+        m_openAfterReviewPath.clear();
+        m_placeholderOpening = false;
+        m_placeholderSelected.clear();
+        m_sharedApplyPending = false;
+        m_sharedApplyLock.reset();
+        m_sharedReviewFingerprint.clear();
+        m_sharedChanges.clear();
+        m_sharedPlan.clear();
+        setErrorMessage(failure);
+        emit sharedScanChanged();
+        if (m_isBackgroundSync)
+            finishBackgroundSharedScan(false, failure);
+        return;
+    }
+    QLockFile pinsLock(QDir(m_cacheRoot).filePath(QStringLiteral("pins.lock")));
+    if (!pinsLock.tryLock(1000)) {
+        setErrorMessage(tr("The offline list is busy. Please try syncing again."));
+        m_openAfterReviewPath.clear();
+        m_placeholderOpening = false;
+        m_placeholderSelected.clear();
+        m_sharedApplyPending = false;
+        m_sharedApplyLock.reset();
+        emit sharedScanChanged();
+        if (m_isBackgroundSync)
+            finishBackgroundSharedScan(false, m_errorMessage);
+        return;
+    }
+    QSettings pinSettings;
+    pinSettings.sync();
+    if (pinSettings.status() != QSettings::NoError) {
+        setErrorMessage(tr("The offline list could not be read."));
+        m_openAfterReviewPath.clear();
+        m_placeholderOpening = false;
+        m_placeholderSelected.clear();
+        m_sharedApplyPending = false;
+        m_sharedApplyLock.reset();
+        emit sharedScanChanged();
+        if (m_isBackgroundSync)
+            finishBackgroundSharedScan(false, m_errorMessage);
+        return;
+    }
+    m_sharedPinRevision = pinSettings.value(
+        accountSetting(QStringLiteral("offline/pinRevision")), 0).toULongLong();
+    m_sharedPlan = SyncPlanner::compare(m_sharedBase.files, m_sharedRemoteFiles,
+                                       m_sharedLocalFiles);
+    for (SyncPlanner::Change &change : m_sharedPlan) {
+        if (!isPinned(change.path))
+            continue;
+        if (change.action == SyncPlanner::CreatePlaceholder)
+            change.action = SyncPlanner::CreatePinnedPlaceholder;
+        else if (change.action == SyncPlanner::UpdatePlaceholder)
+            change.action = SyncPlanner::Download;
+    }
+    for (auto it = m_sharedLocalFiles.cbegin(); it != m_sharedLocalFiles.cend(); ++it) {
+        const auto base = m_sharedBase.files.constFind(it.key());
+        const auto remote = m_sharedRemoteFiles.constFind(it.key());
+        if (it->kind != SyncPlanner::Placeholder || !isPinned(it.key())
+            || base == m_sharedBase.files.cend() || remote == m_sharedRemoteFiles.cend()
+            || base->materialized || base->hash != it->hash || base->etag != remote->etag
+            || !SyncPlanner::hasStrongEtag(remote->etag))
+            continue;
+        m_sharedPlan.append(SyncPlanner::Change{
+            it.key(), SyncPlanner::Download, remote->etag, it->hash});
+    }
+    const QVector<SyncPlanner::Change> directories = SyncPlanner::compareDirectories(
+        m_sharedBase.directories, m_sharedRemoteDirectories,
+        m_sharedLocalDirectories, m_sharedPlan);
+    m_sharedPlan += directories;
+    QSet<QString> typeConflicts;
+    for (const SyncPlanner::Change &directory : directories) {
+        if (directory.action == SyncPlanner::Conflict)
+            typeConflicts.insert(directory.path);
+    }
+    for (auto it = m_sharedRemoteFiles.cbegin(); it != m_sharedRemoteFiles.cend(); ++it) {
+        if (m_sharedLocalDirectories.contains(it.key()))
+            typeConflicts.insert(it.key());
+    }
+    for (auto it = m_sharedRemoteDirectories.cbegin();
+         it != m_sharedRemoteDirectories.cend(); ++it) {
+        if (m_sharedLocalFiles.contains(it.key()))
+            typeConflicts.insert(it.key());
+    }
+    for (const QString &path : typeConflicts) {
+        bool found = false;
+        for (SyncPlanner::Change &change : m_sharedPlan) {
+            if (change.path == path || change.path.startsWith(path + QLatin1Char('/'))) {
+                change.action = SyncPlanner::Conflict;
+                found = found || change.path == path;
+            }
+        }
+        if (!found)
+            m_sharedPlan.append(SyncPlanner::Change{
+                path, SyncPlanner::Conflict, QByteArray(), QByteArray()});
+    }
+    m_sharedChanges.clear();
+    for (const SyncPlanner::Change &change : m_sharedPlan) {
+        m_sharedChanges.append(QVariantMap{
+            {QStringLiteral("path"), change.path},
+            {QStringLiteral("action"), sharedActionName(change.action)}});
+    }
+    m_sharedReviewFingerprint = sharedSnapshotFingerprint();
+    pinsLock.unlock();
+    emit sharedScanChanged();
+    if (m_isBackgroundSync) {
+        finishBackgroundSharedScan(true);
+        return;
+    }
+    if (m_placeholderOpening) {
+        const QStringList paths = SyncPlanner::placeholderDownloads(
+            m_placeholderSelected, m_sharedBase.files, m_sharedRemoteFiles, m_sharedLocalFiles);
+        if (paths.isEmpty()) {
+            m_placeholderOpening = false;
+            m_placeholderSelected.clear();
+            m_sharedApplyLock.reset();
+            setErrorMessage(tr("The placeholder or server file changed. Review synchronization first."));
+            emit sharedScanChanged();
+            return;
+        }
+        m_sharedDownloadQueue.clear();
+        for (const QString &path : paths) {
+            m_sharedDownloadQueue.enqueue(SyncPlanner::Change{
+                path, SyncPlanner::Download, m_sharedRemoteFiles.value(path).etag,
+                m_sharedLocalFiles.value(path).hash});
+        }
+        m_sharedApplyPending = true;
+        setSyncing(true);
+        emit sharedScanChanged();
+        applyNextSharedDownload();
+        return;
+    }
+    if (m_sharedApplyPending) {
+        if (m_sharedReviewFingerprint != m_sharedApprovedFingerprint) {
+            m_sharedApplyPending = false;
+            m_sharedApplyLock.reset();
+            setErrorMessage(tr("The files changed after review. Review the new changes before syncing."));
+            emit sharedScanChanged();
+            if (!m_sharedChanges.isEmpty())
+                emit sharedReviewReady();
+        } else {
+            applyReviewedSharedSync();
+        }
+        return;
+    }
+    if (m_sharedChanges.isEmpty()) {
+        setSyncStatus(tr("The shared folder has no pending changes."));
+        finishPinReconciliation();
+        if (!m_openAfterReviewPath.isEmpty()) {
+            m_openAfterReviewPath.clear();
+            setErrorMessage(tr("The file is no longer available. Review the changes again."));
+        }
+    } else {
+        emit sharedReviewReady();
+    }
+}
+
+QByteArray NextcloudClient::sharedSnapshotFingerprint() const
+{
+    QByteArray data;
+    QDataStream stream(&data, QIODevice::WriteOnly);
+    stream.setVersion(QDataStream::Qt_5_6);
+    stream << m_accountId << m_sharedRoot << m_sharedPinRevision;
+    stream << quint32(m_sharedBase.files.size());
+    for (auto it = m_sharedBase.files.cbegin(); it != m_sharedBase.files.cend(); ++it)
+        stream << it.key() << it.value().materialized << it.value().etag << it.value().hash;
+    QStringList dirs = m_sharedBase.directories.values();
+    dirs.sort();
+    stream << dirs;
+    stream << quint32(m_sharedRemoteFiles.size());
+    for (auto it = m_sharedRemoteFiles.cbegin(); it != m_sharedRemoteFiles.cend(); ++it)
+        stream << it.key() << it.value().etag << it.value().size << it.value().sizeKnown;
+    stream << quint32(m_sharedRemoteDirectories.size());
+    for (auto it = m_sharedRemoteDirectories.cbegin(); it != m_sharedRemoteDirectories.cend(); ++it)
+        stream << it.key() << it.value().etag;
+    stream << quint32(m_sharedLocalFiles.size());
+    for (auto it = m_sharedLocalFiles.cbegin(); it != m_sharedLocalFiles.cend(); ++it)
+        stream << it.key() << qint32(it.value().kind) << it.value().hash;
+    dirs = m_sharedLocalDirectories.values();
+    dirs.sort();
+    stream << dirs;
+    return QCryptographicHash::hash(data, QCryptographicHash::Sha256);
+}
+
+void NextcloudClient::finishPinReconciliation()
+{
+    QLockFile lock(QDir(m_cacheRoot).filePath(QStringLiteral("pins.lock")));
+    if (!lock.tryLock(1000)) {
+        setErrorMessage(tr("The offline list is busy. Please try syncing again."));
+        return;
+    }
+    QSettings settings;
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        setErrorMessage(tr("The offline list could not be read."));
+        return;
+    }
+    const quint64 revision = settings.value(
+        accountSetting(QStringLiteral("offline/pinRevision")), 0).toULongLong();
+    if (revision != m_sharedPinRevision) {
+        lock.unlock();
+        queuePinReconciliation();
+        return;
+    }
+    settings.remove(accountSetting(QStringLiteral("offline/pinsDirty")));
+    settings.setValue(accountSetting(QStringLiteral("offline/syncComplete")), true);
+    settings.setValue(accountSetting(QStringLiteral("offline/syncFailed")), false);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        setErrorMessage(tr("The sync state could not be saved."));
+        return;
+    }
+    emit offlineListSyncedChanged();
+}
+
+void NextcloudClient::confirmSharedSync()
+{
+    if (!onlineReady() || !m_persistentFeaturesAvailable || m_sharedScanBusy
+        || m_sharedApplyPending || m_syncing || m_fileOperationInProgress
+        || m_backgroundSyncing || m_sharedPlan.isEmpty()
+        || m_sharedReviewFingerprint.isEmpty()) {
+        setErrorMessage(tr("Review the current changes before syncing."));
+        return;
+    }
+    m_sharedApplyLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
+    if (!m_sharedApplyLock->tryLock()) {
+        m_sharedApplyLock.reset();
+        setErrorMessage(tr("Another file operation is already in progress."));
+        return;
+    }
+    m_sharedApprovedFingerprint = m_sharedReviewFingerprint;
+    m_sharedApplyPending = true;
+    emit sharedScanChanged();
+    beginSharedScan();
+    if (!m_sharedScanBusy && m_sharedApplyPending) {
+        m_sharedApplyPending = false;
+        m_sharedApplyLock.reset();
+        emit sharedScanChanged();
+    }
+}
+
+void NextcloudClient::cancelSharedReview()
+{
+    m_openAfterReviewPath.clear();
+}
+
+void NextcloudClient::applyReviewedSharedSync()
+{
+    setSyncing(true);
+    for (const SyncPlanner::Change &change : m_sharedPlan) {
+        if (change.action != SyncPlanner::CreateLocalDirectory
+            && change.action != SyncPlanner::AdoptDirectory
+            && change.action != SyncPlanner::CreateRemoteDirectory
+            && change.action != SyncPlanner::Upload
+            && change.action != SyncPlanner::DeleteRemote
+            && change.action != SyncPlanner::DeleteLocal
+            && change.action != SyncPlanner::RemoveMissingRecord
+            && change.action != SyncPlanner::RestoreRemoteAfterConflict
+            && change.action != SyncPlanner::RestoreLocalAfterConflict
+            && change.action != SyncPlanner::PreserveBothAfterConflict
+            && change.action != SyncPlanner::RemoveMissingDirectoryRecord
+            && change.action != SyncPlanner::DeleteLocalDirectory
+            && change.action != SyncPlanner::DeleteRemoteDirectory
+            && change.action != SyncPlanner::Download
+            && change.action != SyncPlanner::CreatePlaceholder
+            && change.action != SyncPlanner::CreatePinnedPlaceholder
+            && change.action != SyncPlanner::AdoptPlaceholder
+            && change.action != SyncPlanner::UpdatePlaceholder) {
+            finishSharedApply(false, tr("This sync includes changes that cannot yet be applied safely."));
+            return;
+        }
+    }
+    QString failure;
+    if (!QFileInfo::exists(m_sharedRoot)) {
+        const QFileInfo root(m_sharedRoot);
+        if (!SharedSnapshot::createDirectory(root.absolutePath(), root.fileName(), &failure)) {
+            finishSharedApply(false, failure);
+            return;
+        }
+    }
+    for (const QString &directory : m_sharedLocalDirectories) {
+        if (m_sharedRemoteDirectories.contains(directory))
+            m_sharedBase.directories.insert(directory);
+    }
+    const QString statePath = QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json"));
+    QList<SyncPlanner::Change> directories;
+    QList<SyncPlanner::Change> remoteDirectories;
+    QList<SyncPlanner::Change> uploads;
+    QList<SyncPlanner::Change> deletes;
+    QList<SyncPlanner::Change> localDeletes;
+    QList<SyncPlanner::Change> missingRecords;
+    QList<SyncPlanner::Change> downloads;
+    QList<SyncPlanner::Change> localDirectoryDeletes;
+    QList<SyncPlanner::Change> remoteDirectoryDeletes;
+    QList<SyncPlanner::Change> files;
+    bool adoptDirectories = false;
+    for (const SyncPlanner::Change &change : m_sharedPlan) {
+        if (change.action == SyncPlanner::CreateLocalDirectory)
+            directories.append(change);
+        else if (change.action == SyncPlanner::AdoptDirectory)
+            adoptDirectories = true;
+        else if (change.action == SyncPlanner::CreateRemoteDirectory)
+            remoteDirectories.append(change);
+        else if (change.action == SyncPlanner::Upload
+                 || change.action == SyncPlanner::RestoreLocalAfterConflict)
+            uploads.append(change);
+        else if (change.action == SyncPlanner::DeleteRemote)
+            deletes.append(change);
+        else if (change.action == SyncPlanner::DeleteLocal)
+            localDeletes.append(change);
+        else if (change.action == SyncPlanner::RemoveMissingRecord)
+            missingRecords.append(change);
+        else if (change.action == SyncPlanner::Download
+                 || change.action == SyncPlanner::PreserveBothAfterConflict)
+            downloads.append(change);
+        else if (change.action == SyncPlanner::DeleteLocalDirectory
+                 || change.action == SyncPlanner::RemoveMissingDirectoryRecord)
+            localDirectoryDeletes.append(change);
+        else if (change.action == SyncPlanner::DeleteRemoteDirectory)
+            remoteDirectoryDeletes.append(change);
+        else
+            files.append(change);
+    }
+    std::sort(directories.begin(), directories.end(),
+              [](const SyncPlanner::Change &a, const SyncPlanner::Change &b) {
+        return a.path.count(QLatin1Char('/')) < b.path.count(QLatin1Char('/'));
+    });
+    bool success = true;
+    if (adoptDirectories && !SharedState::save(statePath, m_accountId, m_sharedBase, &failure))
+        success = false;
+    for (const SyncPlanner::Change &change : missingRecords) {
+        if (!success)
+            break;
+        if (!SharedSnapshot::isFileAbsent(m_sharedRoot, change.path, &failure)) {
+            success = false;
+            break;
+        }
+        m_sharedBase.files.remove(change.path);
+        if (!SharedState::save(statePath, m_accountId, m_sharedBase, &failure)) {
+            success = false;
+            break;
+        }
+    }
+    for (const SyncPlanner::Change &change : directories) {
+        if (!success)
+            break;
+        if (!SharedSnapshot::createDirectory(m_sharedRoot, change.path, &failure)) {
+            success = false;
+            break;
+        }
+        m_sharedBase.directories.insert(change.path);
+        if (!SharedState::save(statePath, m_accountId, m_sharedBase, &failure)) {
+            success = false;
+            break;
+        }
+    }
+    if (success) {
+        for (const SyncPlanner::Change &change : files) {
+            SyncPlanner::Baseline baseline = m_sharedBase.files.value(change.path);
+            if (change.action == SyncPlanner::CreatePlaceholder
+                || change.action == SyncPlanner::CreatePinnedPlaceholder
+                || change.action == SyncPlanner::RestoreRemoteAfterConflict) {
+                QByteArray hash;
+                if (!SharedSnapshot::isFileAbsent(m_sharedRoot, change.path, &failure)
+                    || !SharedSnapshot::createPlaceholder(m_sharedRoot, m_accountId, change.path, m_cacheRoot,
+                                                       &hash, &failure)) {
+                    success = false;
+                    break;
+                }
+                baseline.materialized = false;
+                baseline.hash = hash;
+            } else if (change.action == SyncPlanner::AdoptPlaceholder
+                       || change.action == SyncPlanner::UpdatePlaceholder) {
+                QString path;
+                QByteArray hash;
+                if (!SharedSnapshot::resolvePlaceholder(m_sharedRoot, m_accountId,
+                        QDir(m_sharedRoot).filePath(change.path + QStringLiteral(".aurooo")),
+                        &path, &hash, &failure)
+                    || path != change.path || hash != change.expectedHash
+                    || (change.action == SyncPlanner::UpdatePlaceholder
+                        && (!m_sharedBase.files.contains(change.path)
+                            || baseline.materialized || baseline.hash != hash))
+                    || !SharedSnapshot::copyVerifiedFile(m_sharedRoot,
+                        change.path + QStringLiteral(".aurooo"), hash, nullptr, &failure)) {
+                    if (failure.isEmpty())
+                        failure = tr("The placeholder changed after review.");
+                    success = false;
+                    break;
+                }
+                baseline.materialized = false;
+                baseline.hash = hash;
+            }
+            baseline.etag = change.expectedEtag;
+            m_sharedBase.files.insert(change.path, baseline);
+            if (!SharedState::save(statePath, m_accountId, m_sharedBase, &failure)) {
+                success = false;
+                break;
+            }
+            if (change.action == SyncPlanner::CreatePinnedPlaceholder)
+                downloads.append(SyncPlanner::Change{change.path, SyncPlanner::Download,
+                                                     change.expectedEtag, baseline.hash});
+        }
+    }
+    if (!success) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    std::sort(remoteDirectories.begin(), remoteDirectories.end(),
+              [](const SyncPlanner::Change &a, const SyncPlanner::Change &b) {
+        return a.path.count(QLatin1Char('/')) < b.path.count(QLatin1Char('/'));
+    });
+    m_sharedRemoteDirectoryQueue.clear();
+    for (const SyncPlanner::Change &change : remoteDirectories)
+        m_sharedRemoteDirectoryQueue.enqueue(change);
+    m_sharedUploadQueue.clear();
+    for (const SyncPlanner::Change &change : uploads)
+        m_sharedUploadQueue.enqueue(change);
+    m_sharedDeleteQueue.clear();
+    for (const SyncPlanner::Change &change : deletes)
+        m_sharedDeleteQueue.enqueue(change);
+    std::sort(remoteDirectoryDeletes.begin(), remoteDirectoryDeletes.end(),
+              [](const SyncPlanner::Change &a, const SyncPlanner::Change &b) {
+        return a.path.count(QLatin1Char('/')) > b.path.count(QLatin1Char('/'));
+    });
+    m_sharedRemoteDirectoryDeleteQueue.clear();
+    for (const SyncPlanner::Change &change : remoteDirectoryDeletes)
+        m_sharedRemoteDirectoryDeleteQueue.enqueue(change);
+    m_sharedDownloadQueue.clear();
+    for (const SyncPlanner::Change &change : downloads)
+        m_sharedDownloadQueue.enqueue(change);
+    m_sharedLocalDeleteQueue.clear();
+    for (const SyncPlanner::Change &change : localDeletes)
+        m_sharedLocalDeleteQueue.enqueue(change);
+    std::sort(localDirectoryDeletes.begin(), localDirectoryDeletes.end(),
+              [](const SyncPlanner::Change &a, const SyncPlanner::Change &b) {
+        return a.path.count(QLatin1Char('/')) > b.path.count(QLatin1Char('/'));
+    });
+    m_sharedLocalDirectoryDeleteQueue.clear();
+    for (const SyncPlanner::Change &change : localDirectoryDeletes)
+        m_sharedLocalDirectoryDeleteQueue.enqueue(change);
+    applyNextSharedRemoteDirectory();
+}
+
+void NextcloudClient::applyNextSharedRemoteDirectory()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedRemoteDirectoryQueue.isEmpty()) {
+        applyNextSharedUpload();
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedRemoteDirectoryQueue.dequeue();
+    QString failure;
+    if (!SharedSnapshot::containsDirectory(m_sharedRoot, change.path, &failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QUrl url = remoteUrl(change.path, true);
+    if (!isTrustedUrl(url)) {
+        finishSharedApply(false, tr("Refusing to send credentials outside the configured HTTPS server."));
+        return;
+    }
+    QNetworkRequest request(url);
+    request.setRawHeader("Authorization", m_authorizationHeader);
+    request.setRawHeader("If-None-Match", "*");
+    request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, false);
+    QNetworkReply *reply = m_network->sendCustomRequest(request, "MKCOL");
+    m_replies.append(reply);
+    const quint64 requestId = m_requestId;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, requestId, change]() {
+        m_replies.removeAll(reply);
+        if (requestId != m_requestId || !m_sharedApplyPending) {
+            reply->deleteLater();
+            return;
+        }
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const bool ok = reply->error() == QNetworkReply::NoError && status == 201;
+        reply->deleteLater();
+        if (!ok) {
+            finishSharedApply(false, tr("Could not create the remote folder (HTTP %1).").arg(status));
+            return;
+        }
+        QString error;
+        if (!SharedSnapshot::containsDirectory(m_sharedRoot, change.path, &error)) {
+            finishSharedApply(false, error);
+            return;
+        }
+        m_sharedBase.directories.insert(change.path);
+        if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                               m_accountId, m_sharedBase, &error)) {
+            finishSharedApply(false, error);
+            return;
+        }
+        QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedRemoteDirectory);
+    });
+}
+
+void NextcloudClient::applyNextSharedUpload()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedUploadQueue.isEmpty()) {
+        applyNextSharedDelete();
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedUploadQueue.dequeue();
+    QString failure;
+    const QSharedPointer<QTemporaryFile> snapshot(
+        new QTemporaryFile(QDir(m_cacheRoot).filePath(QStringLiteral("shared-upload-XXXXXX"))));
+    if (!snapshot->open()
+        || !SharedSnapshot::copyVerifiedFile(m_sharedRoot, change.path, change.expectedHash,
+                                             snapshot.data(), &failure)
+        || !snapshot->flush() || !snapshot->seek(0)) {
+        if (failure.isEmpty())
+            failure = tr("Could not prepare the local file for upload.");
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QUrl url = remoteUrl(change.path, false);
+    if (!isTrustedUrl(url)) {
+        finishSharedApply(false, tr("Refusing to send credentials outside the configured HTTPS server."));
+        return;
+    }
+    QNetworkRequest request(url);
+    request.setRawHeader("Authorization", m_authorizationHeader);
+    request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, false);
+    if (change.expectedEtag.isEmpty()) {
+        request.setRawHeader("If-None-Match", "*");
+    } else {
+        if (!SyncPlanner::hasStrongEtag(change.expectedEtag)) {
+            finishSharedApply(false, tr("The server file cannot be verified safely."));
+            return;
+        }
+        request.setRawHeader("If-Match", change.expectedEtag);
+    }
+    QNetworkReply *reply = m_network->put(request, snapshot.data());
+    m_replies.append(reply);
+    const quint64 requestId = m_requestId;
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, snapshot, requestId, change]() {
+        m_replies.removeAll(reply);
+        if (requestId != m_requestId || !m_sharedApplyPending) {
+            reply->deleteLater();
+            return;
+        }
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray etag = reply->rawHeader("ETag");
+        const bool ok = reply->error() == QNetworkReply::NoError
+            && (status == 200 || status == 201 || status == 204);
+        reply->deleteLater();
+        if (!ok) {
+            finishSharedApply(false, tr("Could not upload the file (HTTP %1).").arg(status));
+            return;
+        }
+        if (!SyncPlanner::hasStrongEtag(etag)) {
+            finishSharedApply(false, tr("The upload completed, but the server did not return a usable version. Review the file again."));
+            return;
+        }
+        SyncPlanner::Baseline baseline;
+        baseline.materialized = true;
+        baseline.etag = etag;
+        baseline.hash = change.expectedHash;
+        m_sharedBase.files.insert(change.path, baseline);
+        QString error;
+        if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                               m_accountId, m_sharedBase, &error)) {
+            finishSharedApply(false, error);
+            return;
+        }
+        QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedUpload);
+    });
+}
+
+void NextcloudClient::applyNextSharedDelete()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedDeleteQueue.isEmpty()) {
+        applyNextSharedRemoteDirectoryDelete();
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedDeleteQueue.dequeue();
+    QString failure;
+    if (!SyncPlanner::hasStrongEtag(change.expectedEtag)
+        || !SharedSnapshot::isFileAbsent(m_sharedRoot, change.path, &failure)) {
+        if (failure.isEmpty())
+            failure = tr("The server file cannot be verified safely.");
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QUrl url = remoteUrl(change.path, false);
+    if (!isTrustedUrl(url)) {
+        finishSharedApply(false, tr("Refusing to send credentials outside the configured HTTPS server."));
+        return;
+    }
+    QNetworkRequest request(url);
+    request.setRawHeader("Authorization", m_authorizationHeader);
+    request.setRawHeader("If-Match", change.expectedEtag);
+    request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, false);
+    QNetworkReply *reply = m_network->sendCustomRequest(request, "DELETE");
+    m_replies.append(reply);
+    const quint64 requestId = m_requestId;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, requestId, change]() {
+        m_replies.removeAll(reply);
+        if (requestId != m_requestId || !m_sharedApplyPending) {
+            reply->deleteLater();
+            return;
+        }
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const bool ok = reply->error() == QNetworkReply::NoError
+            && (status == 200 || status == 204);
+        reply->deleteLater();
+        if (!ok) {
+            finishSharedApply(false, tr("Could not delete the server file (HTTP %1).").arg(status));
+            return;
+        }
+        m_sharedBase.files.remove(change.path);
+        QString error;
+        if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                               m_accountId, m_sharedBase, &error)) {
+            finishSharedApply(false, error);
+            return;
+        }
+        QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedDelete);
+    });
+}
+
+void NextcloudClient::applyNextSharedRemoteDirectoryDelete()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedRemoteDirectoryDeleteQueue.isEmpty()) {
+        applyNextSharedDownload();
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedRemoteDirectoryDeleteQueue.dequeue();
+    QString failure;
+    if (!SharedSnapshot::isFileAbsent(m_sharedRoot, change.path, &failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QUrl url = remoteUrl(change.path, true);
+    if (!isTrustedUrl(url)) {
+        finishSharedApply(false, tr("Refusing to send credentials outside the configured HTTPS server."));
+        return;
+    }
+    sendRequest(url, "PROPFIND", kListingBody, "1",
+                [this, change, url](QNetworkReply *reply) {
+        if (!m_sharedApplyPending)
+            return;
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        QVariantList entries;
+        QByteArray etag;
+        QString error;
+        if (reply->error() != QNetworkReply::NoError || (status != 200 && status != 207)
+            || !parseFiles(reply->readAll(), change.path, &entries, &error, true, &etag)
+            || !entries.isEmpty()
+            || !SharedSnapshot::isFileAbsent(m_sharedRoot, change.path, &error)) {
+            if (error.isEmpty())
+                error = tr("The server folder is not empty or could not be verified. Review the changes again.");
+            finishSharedApply(false, error);
+            return;
+        }
+        QNetworkRequest request(url);
+        request.setRawHeader("Authorization", m_authorizationHeader);
+        if (SyncPlanner::hasStrongEtag(etag))
+            request.setRawHeader("If-Match", etag);
+        request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, false);
+        QNetworkReply *deletion = m_network->sendCustomRequest(request, "DELETE");
+        m_replies.append(deletion);
+        const quint64 requestId = m_requestId;
+        connect(deletion, &QNetworkReply::finished, this, [this, deletion, requestId, change]() {
+            m_replies.removeAll(deletion);
+            if (requestId != m_requestId || !m_sharedApplyPending) {
+                deletion->deleteLater();
+                return;
+            }
+            const int status = deletion->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool ok = deletion->error() == QNetworkReply::NoError
+                && (status == 200 || status == 204);
+            deletion->deleteLater();
+            if (!ok) {
+                finishSharedApply(false, tr("Could not delete the server folder (HTTP %1).").arg(status));
+                return;
+            }
+            m_sharedBase.directories.remove(change.path);
+            QString error;
+            if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   m_accountId, m_sharedBase, &error)) {
+                finishSharedApply(false, error);
+                return;
+            }
+            QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedRemoteDirectoryDelete);
+        });
+    });
+}
+
+bool NextcloudClient::recoverSharedRemoval(QString *failure)
+{
+    const QString journalPath = QDir(m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+    SharedState::PendingRemoval pending;
+    const SharedState::LoadResult loaded = SharedState::loadPendingRemoval(
+        journalPath, m_accountId, &pending, failure);
+    if (loaded == SharedState::NotFound)
+        return true;
+    if (loaded != SharedState::Loaded)
+        return false;
+
+    const QString recovery = QDir(m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+    const QFileInfo recoveryInfo(recovery);
+    const QFileInfo backup(QDir(recovery).filePath(pending.backupName));
+    if (recoveryInfo.isSymLink() || !recoveryInfo.isDir() || backup.isSymLink()) {
+        *failure = tr("The recovery folder is missing or unsafe.");
+        return false;
+    }
+    const bool hasBase = m_sharedBase.files.contains(pending.path);
+    const SyncPlanner::Baseline current = m_sharedBase.files.value(pending.path);
+    const bool oldBase = pending.hadBaseline
+        ? hasBase && current.materialized == pending.baseline.materialized
+            && current.etag == pending.baseline.etag && current.hash == pending.baseline.hash
+        : !hasBase;
+    const bool newBase = hasBase && !pending.stagedName.isEmpty() && current.materialized
+        && current.etag == pending.newEtag && current.hash == pending.newHash;
+    if (hasBase && !oldBase && !newBase) {
+        *failure = tr("The recovery record does not match the saved sync state.");
+        return false;
+    }
+    const QByteArray sourceHash = pending.sourceHash.isEmpty()
+        ? pending.baseline.hash : pending.sourceHash;
+    const QString source = pending.path
+        + (pending.baseline.materialized || !pending.sourceHash.isEmpty()
+               ? QString() : QStringLiteral(".aurooo"));
+    if (backup.exists()) {
+        if (!SharedSnapshot::copyVerifiedFile(recovery, pending.backupName,
+                                              sourceHash, nullptr, failure))
+            return false;
+        if (!pending.stagedName.isEmpty()) {
+            QString absentError;
+            if (SharedSnapshot::isFileAbsent(m_sharedRoot, pending.path, &absentError)) {
+                if (!oldBase) {
+                    *failure = tr("The interrupted download needs manual review.");
+                    return false;
+                }
+                if (!SharedSnapshot::linkVerifiedFile(recovery, pending.stagedName,
+                                                       m_sharedRoot, pending.path,
+                                                       pending.newHash, failure))
+                    return false;
+            } else if (!SharedSnapshot::copyVerifiedFile(m_sharedRoot, pending.path,
+                                                          pending.newHash, nullptr, failure)
+                       || !SharedSnapshot::isFileAbsent(m_sharedRoot,
+                                pending.path + QStringLiteral(".aurooo"), failure)) {
+                return false;
+            }
+            if (!oldBase && !newBase) {
+                *failure = tr("The interrupted download needs manual review.");
+                return false;
+            }
+            SyncPlanner::Baseline replacement;
+            replacement.materialized = true;
+            replacement.etag = pending.newEtag;
+            replacement.hash = pending.newHash;
+            m_sharedBase.files.insert(pending.path, replacement);
+            if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   m_accountId, m_sharedBase, failure))
+                return false;
+        } else if (!SharedSnapshot::isFileAbsent(m_sharedRoot, pending.path, failure)) {
+            return false;
+        } else if (hasBase) {
+            m_sharedBase.files.remove(pending.path);
+            if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                                   m_accountId, m_sharedBase, failure))
+                return false;
+        }
+    } else if (!oldBase || !SharedSnapshot::copyVerifiedFile(
+                   m_sharedRoot, source, sourceHash, nullptr, failure)) {
+        if (failure->isEmpty())
+            *failure = tr("The interrupted removal needs manual review.");
+        return false;
+    }
+    if (!QFile::remove(journalPath)) {
+        *failure = tr("Could not clear the recovery record.");
+        return false;
+    }
+    if (!pending.stagedName.isEmpty()
+        && QFileInfo::exists(QDir(recovery).filePath(pending.stagedName))
+        && !QFile::remove(QDir(recovery).filePath(pending.stagedName))) {
+        *failure = tr("Could not remove the temporary recovery file.");
+        return false;
+    }
+    return true;
+}
+
+bool NextcloudClient::prepareSharedRecovery(QString *recovery, QString *failure)
+{
+    *recovery = QDir(m_cacheRoot).filePath(QStringLiteral("shared-recovery"));
+    const QFileInfo info(*recovery);
+    if (info.isSymLink() || (!info.exists() && !QDir().mkpath(*recovery))
+        || !QFileInfo(*recovery).isDir()) {
+        *failure = tr("Could not create the recovery folder.");
+        return false;
+    }
+    const int directory = ::open(QFile::encodeName(m_cacheRoot).constData(),
+                                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const bool durable = directory >= 0 && ::fsync(directory) == 0;
+    if (directory >= 0)
+        ::close(directory);
+    if (!durable) {
+        *failure = tr("Could not safely persist the recovery folder.");
+        return false;
+    }
+    return true;
+}
+
+void NextcloudClient::applyNextSharedDownload()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedDownloadQueue.isEmpty()) {
+        if (m_placeholderOpening)
+            finishSharedApply(true);
+        else
+            applyNextSharedLocalDelete();
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedDownloadQueue.dequeue();
+    const bool hadBaseline = m_sharedBase.files.contains(change.path);
+    SyncPlanner::Baseline baseline = m_sharedBase.files.value(change.path);
+    if (!hadBaseline && change.action == SyncPlanner::PreserveBothAfterConflict) {
+        baseline.materialized = true;
+        baseline.etag = change.expectedEtag;
+        baseline.hash = change.expectedHash;
+    }
+    if ((!hadBaseline && change.action != SyncPlanner::PreserveBothAfterConflict)
+        || (change.action != SyncPlanner::PreserveBothAfterConflict
+            && baseline.hash != change.expectedHash)
+        || !SyncPlanner::hasStrongEtag(baseline.etag)
+        || !SyncPlanner::hasStrongEtag(change.expectedEtag)) {
+        finishSharedApply(false, tr("The file versions cannot be verified safely."));
+        return;
+    }
+    QString recovery;
+    QString failure;
+    if (!prepareSharedRecovery(&recovery, &failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QString stagedName = QUuid::createUuid().toString();
+    const QString stagedPath = QDir(recovery).filePath(stagedName);
+    downloadFile(change.path, QFileInfo(change.path).fileName(), stagedPath, QByteArray(),
+                 [this, change, baseline, hadBaseline, recovery, stagedName, stagedPath]
+                 (bool success, const QString &error, bool, const QByteArray &etag, bool) {
+        if (!m_sharedApplyPending)
+            return;
+        if (!success || etag != change.expectedEtag) {
+            if (QFileInfo::exists(stagedPath) && !QFile::remove(stagedPath)) {
+                finishSharedApply(false, tr("Could not remove the temporary recovery file."));
+                return;
+            }
+            finishSharedApply(false, success ? tr("The server file changed during download.") : error);
+            return;
+        }
+        QFile staged(stagedPath);
+        const QString hash = fileHash(stagedPath);
+        const int directory = ::open(QFile::encodeName(recovery).constData(),
+                                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const bool durable = staged.open(QIODevice::ReadOnly) && !hash.isEmpty()
+            && ::fsync(staged.handle()) == 0 && directory >= 0 && ::fsync(directory) == 0;
+        if (directory >= 0)
+            ::close(directory);
+        staged.close();
+        if (!durable) {
+            finishSharedApply(false, tr("Could not safely persist the downloaded file."));
+            return;
+        }
+        if (change.action == SyncPlanner::PreserveBothAfterConflict) {
+            QString placeholderError;
+            if (!SharedSnapshot::isFileAbsent(m_sharedRoot,
+                                               change.path + QStringLiteral(".aurooo"),
+                                               &placeholderError)) {
+                finishSharedApply(false, placeholderError);
+                return;
+            }
+            const QString suffix = QFileInfo(change.path).suffix();
+            const QString copyPath = change.path + QStringLiteral(".conflict-")
+                + QString::fromLatin1(change.expectedHash.left(12))
+                + (suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix);
+            QTemporaryFile snapshot(QDir(m_cacheRoot).filePath(QStringLiteral("conflict-XXXXXX")));
+            QString copyFailure;
+            if (!snapshot.open()
+                || !SharedSnapshot::copyVerifiedFile(m_sharedRoot, change.path,
+                                                       change.expectedHash, &snapshot, &copyFailure)
+                || !snapshot.flush() || ::fsync(snapshot.handle()) != 0) {
+                if (copyFailure.isEmpty())
+                    copyFailure = tr("Could not preserve the changed local file.");
+                finishSharedApply(false, copyFailure);
+                return;
+            }
+            if (SharedSnapshot::isFileAbsent(m_sharedRoot, copyPath, &copyFailure)) {
+                if (!SharedSnapshot::linkVerifiedFile(m_cacheRoot,
+                        QFileInfo(snapshot.fileName()).fileName(), m_sharedRoot, copyPath,
+                        change.expectedHash, &copyFailure)) {
+                    finishSharedApply(false, copyFailure);
+                    return;
+                }
+            } else if (!SharedSnapshot::copyVerifiedFile(m_sharedRoot, copyPath,
+                                                           change.expectedHash, nullptr, &copyFailure)) {
+                finishSharedApply(false, tr("The conflict copy already exists or is unsafe: %1")
+                                        .arg(copyPath));
+                return;
+            }
+        }
+        const QString journal = QDir(m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+        if (QFileInfo(journal).exists() || QFileInfo(journal).isSymLink()) {
+            finishSharedApply(false, tr("An earlier removal needs recovery first."));
+            return;
+        }
+        SharedState::PendingRemoval pending;
+        pending.path = change.path;
+        pending.baseline = baseline;
+        pending.hadBaseline = hadBaseline;
+        if (change.action == SyncPlanner::PreserveBothAfterConflict)
+            pending.sourceHash = change.expectedHash;
+        pending.backupName = QUuid::createUuid().toString();
+        pending.stagedName = stagedName;
+        pending.newEtag = change.expectedEtag;
+        pending.newHash = hash.toLatin1();
+        QString failure;
+        const QString source = change.path
+            + (baseline.materialized || !pending.sourceHash.isEmpty()
+                   ? QString() : QStringLiteral(".aurooo"));
+        if (!SharedState::savePendingRemoval(journal, m_accountId, pending, &failure)
+            || !SharedSnapshot::quarantineFile(m_sharedRoot, source,
+                                                pending.sourceHash.isEmpty()
+                                                    ? baseline.hash : pending.sourceHash,
+                                                recovery, pending.backupName, &failure)
+            || !recoverSharedRemoval(&failure)) {
+            finishSharedApply(false, failure);
+            return;
+        }
+        if (m_placeholderOpening && change.path == m_placeholderSelected
+            && !openLocalFile(QDir(m_sharedRoot).filePath(change.path))) {
+            finishSharedApply(false, errorMessage());
+            return;
+        }
+        QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedDownload);
+    }, change.expectedEtag,
+       m_placeholderOpening && change.path != m_placeholderSelected ? 5LL * 1024 * 1024 : -1);
+}
+
+void NextcloudClient::applyNextSharedLocalDelete()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedLocalDeleteQueue.isEmpty()) {
+        applyNextSharedLocalDirectoryDelete();
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedLocalDeleteQueue.dequeue();
+    const SyncPlanner::Baseline baseline = m_sharedBase.files.value(change.path);
+    if (!m_sharedBase.files.contains(change.path)
+        || baseline.hash != change.expectedHash
+        || !SyncPlanner::hasStrongEtag(baseline.etag)) {
+        finishSharedApply(false, tr("The local file cannot be verified safely."));
+        return;
+    }
+    QString recovery;
+    QString failure;
+    if (!prepareSharedRecovery(&recovery, &failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QString journalPath = QDir(m_cacheRoot).filePath(QStringLiteral("shared-removal.json"));
+    if (QFileInfo(journalPath).exists() || QFileInfo(journalPath).isSymLink()) {
+        finishSharedApply(false, tr("An earlier removal needs recovery first."));
+        return;
+    }
+    SharedState::PendingRemoval pending;
+    pending.path = change.path;
+    pending.baseline = baseline;
+    pending.backupName = QUuid::createUuid().toString();
+    if (!SharedState::savePendingRemoval(journalPath, m_accountId, pending, &failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    const QString source = change.path
+        + (baseline.materialized ? QString() : QStringLiteral(".aurooo"));
+    if (!SharedSnapshot::quarantineFile(m_sharedRoot, source, baseline.hash,
+                                        recovery, pending.backupName, &failure)
+        || !recoverSharedRemoval(&failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedLocalDelete);
+}
+
+void NextcloudClient::applyNextSharedLocalDirectoryDelete()
+{
+    if (!m_sharedApplyPending)
+        return;
+    if (m_sharedLocalDirectoryDeleteQueue.isEmpty()) {
+        finishSharedApply(true);
+        return;
+    }
+    const SyncPlanner::Change change = m_sharedLocalDirectoryDeleteQueue.dequeue();
+    QString failure;
+    const bool removed = change.action == SyncPlanner::DeleteLocalDirectory
+        ? SharedSnapshot::removeEmptyDirectory(m_sharedRoot, change.path, &failure)
+        : SharedSnapshot::isFileAbsent(m_sharedRoot, change.path, &failure);
+    if (!removed) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    m_sharedBase.directories.remove(change.path);
+    if (!SharedState::save(QDir(m_cacheRoot).filePath(QStringLiteral("shared-state.json")),
+                           m_accountId, m_sharedBase, &failure)) {
+        finishSharedApply(false, failure);
+        return;
+    }
+    QTimer::singleShot(0, this, &NextcloudClient::applyNextSharedLocalDirectoryDelete);
+}
+
+void NextcloudClient::finishSharedApply(bool success, const QString &failure)
+{
+    const bool openingPlaceholder = m_placeholderOpening;
+    const QString openAfterReview = m_openAfterReviewPath;
+    m_openAfterReviewPath.clear();
+    m_placeholderOpening = false;
+    m_placeholderSelected.clear();
+    m_sharedApplyPending = false;
+    m_sharedApplyLock.reset();
+    m_sharedRemoteDirectoryQueue.clear();
+    m_sharedUploadQueue.clear();
+    m_sharedDeleteQueue.clear();
+    m_sharedRemoteDirectoryDeleteQueue.clear();
+    m_sharedDownloadQueue.clear();
+    m_sharedLocalDeleteQueue.clear();
+    m_sharedLocalDirectoryDeleteQueue.clear();
+    m_sharedReviewFingerprint.clear();
+    m_sharedPlan.clear();
+    m_sharedChanges.clear();
+    setSyncing(false);
+    if (openingPlaceholder) {
+        if (!success)
+            setErrorMessage(tr("Could not open or download the placeholder: %1").arg(failure));
+        emit sharedScanChanged();
+        return;
+    }
+    if (!success) {
+        setErrorMessage(tr("Shared sync stopped: %1").arg(failure));
+    } else {
+        setErrorMessage(QString());
+        finishPinReconciliation();
+        QSettings settings;
+        const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+        settings.setValue(accountSetting(QStringLiteral("shared/lastApplied")), now);
+        settings.remove(accountSetting(QStringLiteral("shared/lastChecked")));
+        settings.remove(accountSetting(QStringLiteral("shared/detectedChanges")));
+        settings.remove(accountSetting(QStringLiteral("shared/checkError")));
+        settings.sync();
+        if (settings.status() != QSettings::NoError)
+            setErrorMessage(tr("Changes were applied, but sync status could not be saved."));
+        setSyncStatus(tr("Reviewed changes were applied. Check again for newer changes."));
+        emit sharedSyncApplied();
+        if (!openAfterReview.isEmpty()) {
+            const QString account = m_accountId;
+            QTimer::singleShot(0, this, [this, openAfterReview, account]() {
+                if (!m_authenticated || m_accountId != account)
+                    return;
+                bool found = false;
+                if (openAvailableSharedFile(openAfterReview, &found) && !found)
+                    setErrorMessage(tr("The file is no longer available. Review the changes again."));
+            });
+        }
+    }
+    emit sharedScanChanged();
 }
 
 void NextcloudClient::syncNow()
@@ -1861,7 +3228,7 @@ void NextcloudClient::syncNow()
         setSyncStatus(tr("Offline pinning and sync are disabled in this session."));
         return;
     }
-    startSync();
+    previewSharedSync();
 }
 
 void NextcloudClient::checkConnection()
@@ -1978,15 +3345,67 @@ void NextcloudClient::runBackgroundSync()
 
     setPersistentFeaturesAvailable(true);
     setAuthenticated(true);
-    if (pinMap().isEmpty()
-        && !QSettings().value(accountSetting(QStringLiteral("offline/pinsDirty")),
-                              false).toBool()) {
-        emit syncFinished(true);
+    m_sharedApplyLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
+    if (!m_sharedApplyLock->tryLock()) {
+        m_sharedApplyLock.reset();
+        finishBackgroundSharedScan(false, tr("Another file operation is already in progress."));
         return;
     }
-    publishBackgroundProgress(true);
     m_backgroundSyncDeadline.start(kSyncDeadlineSeconds * 1000);
-    startSync();
+    previewSharedSync();
+    if (!m_sharedScanBusy)
+        finishBackgroundSharedScan(false, m_errorMessage);
+}
+
+void NextcloudClient::finishBackgroundSharedScan(bool success, const QString &failure)
+{
+    m_backgroundSyncDeadline.stop();
+    QSettings settings;
+    if (success) {
+        settings.setValue(accountSetting(QStringLiteral("shared/detectedChanges")),
+                          m_sharedChanges.size());
+        settings.setValue(accountSetting(QStringLiteral("shared/lastChecked")),
+                          QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+        settings.remove(accountSetting(QStringLiteral("shared/checkError")));
+    } else {
+        settings.setValue(accountSetting(QStringLiteral("shared/checkError")),
+                          failure.isEmpty() ? tr("Background check failed.") : failure);
+    }
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        qWarning("Could not save the background shared-folder check status.");
+        success = false;
+    }
+    m_sharedApplyLock.reset();
+    emit syncFinished(success);
+}
+
+void NextcloudClient::readBackgroundSharedStatus()
+{
+    if (m_accountId.isEmpty() || m_isBackgroundSync)
+        return;
+    QSettings settings;
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        setErrorMessage(tr("The background check status could not be read."));
+        return;
+    }
+    const QString failure = settings.value(accountSetting(
+        QStringLiteral("shared/checkError"))).toString();
+    if (!failure.isEmpty()) {
+        setSyncStatus(tr("Background check failed: %1").arg(failure));
+        return;
+    }
+    if (!settings.contains(accountSetting(QStringLiteral("shared/lastChecked"))))
+        return;
+    const QString checked = settings.value(
+        accountSetting(QStringLiteral("shared/lastChecked"))).toString();
+    const int count = settings.value(
+        accountSetting(QStringLiteral("shared/detectedChanges"))).toInt();
+    setSyncStatus(count > 0
+        ? tr("Changes detected: %1. Review them before syncing. Checked: %2.")
+              .arg(count).arg(checked)
+        : tr("Background check found no changes. Checked: %1.").arg(checked));
 }
 
 void NextcloudClient::sendRequest(
@@ -2325,14 +3744,51 @@ bool NextcloudClient::selectAccount()
         QCryptographicHash::Sha256).toHex());
     m_cacheRoot = QDir(Aurora::Application::filesDir(false).path())
         .filePath(QStringLiteral("NextcloudAccounts/") + m_accountId);
-    if (!QDir().mkpath(QDir(m_cacheRoot).filePath(QStringLiteral("files"))))
+    if (!QDir().mkpath(m_cacheRoot))
         return false;
-    m_manifest = QJsonObject();
+    QString cleanupError;
+    if (!purgeLegacyFileCache(&cleanupError)) {
+        setErrorMessage(cleanupError);
+        return false;
+    }
     m_cachedDirectories = QJsonObject();
-    m_openManifest = QJsonObject();
     m_directoryCache.clear();
     loadLocalState();
     emit pinsChanged();
+    return true;
+}
+
+bool NextcloudClient::purgeLegacyFileCache(QString *failure)
+{
+    QSettings settings;
+    const QString key = accountSetting(QStringLiteral("offline/legacyCacheRemoved"));
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        *failure = tr("Could not read the old file cache cleanup state.");
+        return false;
+    }
+    if (settings.value(key, false).toBool())
+        return true;
+    QLockFile cleanupLock(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock")));
+    if (!cleanupLock.tryLock()) {
+        *failure = tr("The old file cache cannot be removed while another sync is running.");
+        return false;
+    }
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        *failure = tr("Could not read the old file cache cleanup state.");
+        return false;
+    }
+    if (settings.value(key, false).toBool())
+        return true;
+    if (!removeLegacyFileCache(m_cacheRoot, failure))
+        return false;
+    settings.setValue(key, true);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        *failure = tr("The old file cache was removed, but its cleanup state could not be saved.");
+        return false;
+    }
     return true;
 }
 
@@ -2344,7 +3800,7 @@ void NextcloudClient::loadLocalState()
     m_lastConnection = settings.value(
         accountSetting(QStringLiteral("connection/lastSuccess"))).toDateTime();
     m_syncStatus = settings.value(accountSetting(QStringLiteral("offline/syncStatus"))).toString();
-    if (!m_syncLock && settings.value(
+    if (settings.value(
             accountSetting(QStringLiteral("offline/syncInProgress")), false).toBool()) {
         QLockFile lock(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock")));
         if (lock.tryLock()) {
@@ -2367,13 +3823,6 @@ void NextcloudClient::loadLocalState()
             setErrorMessage(tr("The sync state could not be read or saved."));
     }
 
-    QFile manifestFile(QDir(m_cacheRoot).filePath(QStringLiteral("manifest.json")));
-    if (manifestFile.open(QIODevice::ReadOnly)) {
-        const QJsonDocument document = QJsonDocument::fromJson(manifestFile.readAll());
-        if (document.isObject())
-            m_manifest = document.object();
-    }
-
     QFile directoriesFile(QDir(m_cacheRoot).filePath(QStringLiteral("directories.json")));
     if (directoriesFile.open(QIODevice::ReadOnly)) {
         const QJsonDocument document = QJsonDocument::fromJson(directoriesFile.readAll());
@@ -2382,22 +3831,6 @@ void NextcloudClient::loadLocalState()
             m_directoryCache = jsonObjectToVariantMap(m_cachedDirectories);
         }
     }
-
-    QFile openManifestFile(QDir(m_cacheRoot).filePath(QStringLiteral("opened.json")));
-    if (openManifestFile.open(QIODevice::ReadOnly)) {
-        const QJsonDocument document = QJsonDocument::fromJson(openManifestFile.readAll());
-        if (document.isObject())
-            m_openManifest = document.object();
-    }
-}
-
-bool NextcloudClient::saveManifest()
-{
-    QSaveFile file(QDir(m_cacheRoot).filePath(QStringLiteral("manifest.json")));
-    if (!file.open(QIODevice::WriteOnly))
-        return false;
-    const QByteArray data = QJsonDocument(m_manifest).toJson(QJsonDocument::Compact);
-    return file.write(data) == data.size() && file.commit();
 }
 
 bool NextcloudClient::saveDirectoryCache()
@@ -2407,15 +3840,6 @@ bool NextcloudClient::saveDirectoryCache()
         return false;
     const QByteArray data = QJsonDocument(m_cachedDirectories)
         .toJson(QJsonDocument::Compact);
-    return file.write(data) == data.size() && file.commit();
-}
-
-bool NextcloudClient::saveOpenManifest()
-{
-    QSaveFile file(QDir(m_cacheRoot).filePath(QStringLiteral("opened.json")));
-    if (!file.open(QIODevice::WriteOnly))
-        return false;
-    const QByteArray data = QJsonDocument(m_openManifest).toJson(QJsonDocument::Compact);
     return file.write(data) == data.size() && file.commit();
 }
 
@@ -2532,11 +3956,15 @@ QVariantMap NextcloudClient::parseResponse(QXmlStreamReader &xml) const
 bool NextcloudClient::parseFiles(const QByteArray &response,
                                 const QString &directory,
                                 QVariantList *files,
-                                QString *failure) const
+                                QString *failure,
+                                bool requireSelf,
+                                QByteArray *selfEtag) const
 {
     QVariantList result;
+    QByteArray resultEtag;
     QXmlStreamReader xml(response);
     bool sawMultistatus = false;
+    bool sawSelf = false;
     const QUrl directoryUrl = remoteUrl(directory, true);
     if (!isTrustedUrl(directoryUrl)) {
         *failure = tr("The requested folder is outside the configured Nextcloud account.");
@@ -2583,8 +4011,16 @@ bool NextcloudClient::parseFiles(const QByteArray &response,
                 entryPath.mid(rootPath.size()).toUtf8());
             if (relativePath.endsWith(QLatin1Char('/')))
                 relativePath.chop(1);
-            if (relativePath == directory)
+            if (relativePath == directory) {
+                if (requireSelf
+                    && (!entry.value(QStringLiteral("isDirectory")).toBool() || sawSelf)) {
+                    *failure = tr("Nextcloud returned an invalid folder listing.");
+                    return false;
+                }
+                sawSelf = true;
+                resultEtag = entry.value(QStringLiteral("etag")).toString().toUtf8();
                 continue;
+            }
 
             const QString expectedParent = directory.isEmpty()
                 ? QString() : directory + QLatin1Char('/');
@@ -2620,6 +4056,8 @@ bool NextcloudClient::parseFiles(const QByteArray &response,
             file.insert(QStringLiteral("size"),
                         entry.value(QStringLiteral("size"),
                                     QVariant::fromValue<qulonglong>(0)));
+            file.insert(QStringLiteral("sizeKnown"),
+                        entry.contains(QStringLiteral("size")));
             file.insert(QStringLiteral("modified"),
                         entry.value(QStringLiteral("modified")).toString());
             file.insert(QStringLiteral("etag"),
@@ -2651,11 +4089,13 @@ bool NextcloudClient::parseFiles(const QByteArray &response,
         }
     }
 
-    if (!sawMultistatus || xml.hasError()) {
+    if (!sawMultistatus || xml.hasError() || (requireSelf && !sawSelf)) {
         *failure = tr("Nextcloud returned an invalid WebDAV file listing.");
         return false;
     }
     *files = result;
+    if (selfEtag)
+        *selfEtag = resultEtag;
     return true;
 }
 
@@ -2684,18 +4124,6 @@ bool NextcloudClient::isTrustedUrl(const QUrl &url) const
         && url.userInfo().isEmpty();
 }
 
-QString NextcloudClient::cachePath(const QString &remotePath,
-                                   const QString &name) const
-{
-    QString suffix;
-    const QString extension = safeFileSuffix(name, &suffix)
-        ? QStringLiteral(".") + suffix : QString();
-    const QByteArray digest = QCryptographicHash::hash(
-        remotePath.toUtf8(), QCryptographicHash::Sha256).toHex();
-    return QDir(m_cacheRoot).filePath(
-        QStringLiteral("files/") + QString::fromLatin1(digest) + extension);
-}
-
 QString NextcloudClient::fileHash(const QString &path) const
 {
     QFile file(path);
@@ -2707,51 +4135,14 @@ QString NextcloudClient::fileHash(const QString &path) const
     return QString::fromLatin1(hash.result().toHex());
 }
 
-QString NextcloudClient::openedCachePath(const QString &remotePath, const QString &name) const
-{
-    return QDir(m_cacheRoot).filePath(QStringLiteral("opened/")
-                                     + QFileInfo(cachePath(remotePath, name)).fileName());
-}
-
-bool NextcloudClient::openCachedUnpinnedFile(const QString &remotePath, const QString &name)
-{
-    if (!safeRelativePath(remotePath))
-        return false;
-    const QString expected = m_openManifest.value(remotePath).toObject()
-        .value(QStringLiteral("sha256")).toString();
-    const QString target = openedCachePath(remotePath, name);
-    if (expected.isEmpty() || fileHash(target) != expected)
-        return false;
-    if (openLocalFile(target))
-        setErrorMessage(tr("Opened a saved copy. It may be older than the server version."));
-    return true;
-}
-
-QString NextcloudClient::cachedFilePath(const QString &remotePath) const
-{
-    const QString relative = m_manifest.value(remotePath).toObject()
-        .value(QStringLiteral("cache")).toString();
-    if (relative.isEmpty())
-        return QString();
-    return QDir(m_cacheRoot).filePath(QStringLiteral("files/") + relative);
-}
-
-bool NextcloudClient::cachedFileIsCurrent(const QString &remotePath) const
-{
-    const QString path = cachedFilePath(remotePath);
-    if (path.isEmpty() || !QFileInfo(path).isFile())
-        return false;
-    const QString expectedHash = m_manifest.value(remotePath).toObject()
-        .value(QStringLiteral("sha256")).toString();
-    return !expectedHash.isEmpty() && fileHash(path) == expectedHash;
-}
-
 void NextcloudClient::downloadFile(
     const QString &remotePath,
     const QString &name,
     const QString &targetPath,
     const QByteArray &ifNoneMatch,
-    const std::function<void(bool, const QString &, bool, const QByteArray &, bool)> &handler)
+    const std::function<void(bool, const QString &, bool, const QByteArray &, bool)> &handler,
+    const QByteArray &ifMatch,
+    qint64 maxBytes)
 {
     const QUrl url = remoteUrl(remotePath, false);
     if (!isTrustedUrl(url)) {
@@ -2765,13 +4156,13 @@ void NextcloudClient::downloadFile(
     }
 
     if (!QDir().mkpath(QFileInfo(targetPath).absolutePath())) {
-        handler(false, tr("Could not create the app's private file cache."), false, QByteArray(), false);
+        handler(false, tr("Could not create temporary storage."), false, QByteArray(), false);
         return;
     }
     QSaveFile *output = new QSaveFile(targetPath, this);
     if (!output->open(QIODevice::WriteOnly)) {
         delete output;
-        handler(false, tr("Could not write to the app's private file cache."), false, QByteArray(), false);
+        handler(false, tr("Could not write to temporary storage."), false, QByteArray(), false);
         return;
     }
 
@@ -2779,6 +4170,8 @@ void NextcloudClient::downloadFile(
     request.setRawHeader("Authorization", m_authorizationHeader);
     if (!ifNoneMatch.isEmpty())
         request.setRawHeader("If-None-Match", ifNoneMatch);
+    if (!ifMatch.isEmpty())
+        request.setRawHeader("If-Match", ifMatch);
     request.setAttribute(QNetworkRequest::FollowRedirectsAttribute, false);
     QNetworkReply *reply = m_network->get(request);
     m_replies.append(reply);
@@ -2792,13 +4185,21 @@ void NextcloudClient::downloadFile(
             && reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200)
             setDownloadProgress(remotePath, received, total);
     });
-    connect(reply, &QIODevice::readyRead, this, [reply, output]() {
+    const QSharedPointer<bool> limitExceeded(new bool(false));
+    connect(reply, &QIODevice::readyRead, this, [reply, output, maxBytes, limitExceeded]() {
         const QByteArray chunk = reply->readAll();
+        if (maxBytes >= 0 && (output->pos() > maxBytes
+                             || chunk.size() > maxBytes - output->pos())) {
+            *limitExceeded = true;
+            reply->abort();
+            return;
+        }
         if (output->write(chunk) != chunk.size())
             reply->abort();
     });
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, output, remotePath, name, ifNoneMatch, handler, requestId]() {
+            [this, reply, output, remotePath, name, ifNoneMatch, handler, requestId,
+             maxBytes, limitExceeded]() {
         m_replies.removeAll(reply);
         if (requestId != m_requestId) {
             output->cancelWriting();
@@ -2812,13 +4213,18 @@ void NextcloudClient::downloadFile(
             publishBackgroundProgress(true);
         }
         const QByteArray tail = reply->readAll();
-        const bool wroteTail = output->write(tail) == tail.size();
+        if (maxBytes >= 0 && (output->pos() > maxBytes
+                             || tail.size() > maxBytes - output->pos()))
+            *limitExceeded = true;
+        const bool wroteTail = !*limitExceeded && output->write(tail) == tail.size();
         const int status = reply->attribute(
             QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QString failure;
         bool success = false;
         bool notModified = false;
-        if (reply->error() != QNetworkReply::NoError) {
+        if (*limitExceeded) {
+            failure = tr("The file is larger than the automatic download limit.");
+        } else if (reply->error() != QNetworkReply::NoError) {
             failure = reply->errorString();
         } else if (status == 304 && !ifNoneMatch.isEmpty()) {
             output->cancelWriting();
@@ -2828,7 +4234,7 @@ void NextcloudClient::downloadFile(
             failure = tr("Nextcloud returned HTTP %1 while downloading %2.")
                 .arg(status).arg(name);
         } else if (!wroteTail) {
-            failure = tr("Could not write the downloaded file to the private cache.");
+            failure = tr("Could not write the downloaded file to temporary storage.");
         } else if (!output->commit()) {
             failure = tr("Could not finish saving the downloaded file.");
         } else {
@@ -2866,6 +4272,7 @@ void NextcloudClient::updateBackgroundTaskState(RuntimeManager::Task::State stat
         refreshBackgroundActivity();
         if (wasRunning && m_authenticated && !m_syncing && !m_backgroundSyncing) {
             loadLocalState();
+            readBackgroundSharedStatus();
             emit syncStatusChanged();
             emit offlineListSyncedChanged();
             if (!m_backgroundRefreshEmitted) {
@@ -2972,20 +4379,6 @@ bool NextcloudClient::pathIsWithin(const QString &path,
     return path == parent || path.startsWith(parent + QLatin1Char('/'));
 }
 
-bool NextcloudClient::pathIsInSyncScope(const QString &path) const
-{
-    for (auto it = m_syncPins.constBegin(); it != m_syncPins.constEnd(); ++it) {
-        const QString pinPath = it.key();
-        if (it.value().toBool()) {
-            if (pathIsWithin(path, pinPath))
-                return true;
-        } else if (path == pinPath) {
-            return true;
-        }
-    }
-    return false;
-}
-
 QString NextcloudClient::parentPath(const QString &path) const
 {
     const int separator = path.lastIndexOf(QLatin1Char('/'));
@@ -2994,7 +4387,7 @@ QString NextcloudClient::parentPath(const QString &path) const
 
 void NextcloudClient::configureBackgroundTask()
 {
-    if (!m_persistentFeaturesAvailable || pinMap().isEmpty())
+    if (!m_persistentFeaturesAvailable || !m_tokenLogin)
         return;
     if (m_scheduleRequested || m_backgroundTaskState == RuntimeManager::Task::Running
         || m_backgroundTaskState == RuntimeManager::Task::Waiting)
@@ -3026,413 +4419,20 @@ void NextcloudClient::reportBackgroundSchedulingError(const RuntimeManager::Erro
     setSecureStorageWarning(m_scheduleWarning);
 }
 
-void NextcloudClient::startSync()
-{
-    if (!onlineReady() || !m_persistentFeaturesAvailable)
-        return;
-    if (m_syncing)
-        return;
-
-    m_pinReconcileTimer.stop();
-    m_syncLock.reset(new QLockFile(QDir(m_cacheRoot).filePath(QStringLiteral("sync.lock"))));
-    if (!m_syncLock->tryLock()) {
-        m_syncLock.reset();
-        if (m_isBackgroundSync) {
-            m_backgroundSyncDeadline.stop();
-            emit syncFinished(false);
-        } else {
-            setSyncStatus(tr("Offline changes are queued until the current sync finishes."));
-            m_pinReconcileTimer.start(1000);
-        }
-        return;
-    }
-
-    QLockFile pinLock(QDir(m_cacheRoot).filePath(QStringLiteral("pins.lock")));
-    if (!pinLock.tryLock(1000)) {
-        m_syncLock.reset();
-        m_backgroundSyncDeadline.stop();
-        setErrorMessage(tr("The offline list is busy. Please try syncing again."));
-        emit syncFinished(false);
-        return;
-    }
-    QSettings settings;
-    settings.sync();
-    if (settings.status() != QSettings::NoError) {
-        m_syncLock.reset();
-        m_backgroundSyncDeadline.stop();
-        setErrorMessage(tr("The offline list could not be read."));
-        emit syncFinished(false);
-        return;
-    }
-    m_syncPins = settings.value(accountSetting(QStringLiteral("offline/pins"))).toMap();
-    m_syncPinRevision = settings.value(
-        accountSetting(QStringLiteral("offline/pinRevision")), 0).toULongLong();
-    settings.setValue(accountSetting(QStringLiteral("offline/syncInProgress")), true);
-    settings.setValue(accountSetting(QStringLiteral("offline/syncComplete")), false);
-    settings.setValue(accountSetting(QStringLiteral("offline/syncFailed")), false);
-    settings.sync();
-    if (settings.status() != QSettings::NoError) {
-        m_syncLock.reset();
-        m_backgroundSyncDeadline.stop();
-        setSyncStatus(tr("Sync could not start because its state could not be saved."));
-        setErrorMessage(tr("The sync state could not be saved (error %1).").arg(settings.status()));
-        emit syncFinished(false);
-        return;
-    }
-    pinLock.unlock();
-    loadLocalState();
-
-    setErrorMessage(QString());
-    setSyncing(true);
-    emit offlineListSyncedChanged();
-    setSyncStatus(tr("Syncing pinned files from Nextcloud…"));
-    m_syncDirectories.clear();
-    m_syncFiles.clear();
-    m_syncDirectoryListings.clear();
-    m_syncVisitedDirectories.clear();
-    m_syncObserved.clear();
-
-    for (auto it = m_syncPins.constBegin(); it != m_syncPins.constEnd(); ++it) {
-        const QString directory = it.value().toBool()
-            ? it.key() : parentPath(it.key());
-        if (!m_syncDirectories.contains(directory))
-            m_syncDirectories.enqueue(directory);
-    }
-    processNextSyncDirectory();
-}
-
 void NextcloudClient::backgroundSyncTimedOut()
 {
-    if (!m_syncing)
-        return;
-    ++m_requestId;
-    const QList<QNetworkReply *> replies = m_replies;
-    m_replies.clear();
-    m_activeDownloads.clear();
-    m_downloadProgress.clear();
-    emit downloadProgressChanged();
-    for (QNetworkReply *reply : replies) {
-        if (reply)
-            reply->abort();
+    if (m_isBackgroundSync && m_sharedScanBusy) {
+        m_sharedScanBusy = false;
+        ++m_requestId;
+        const QList<QNetworkReply *> replies = m_replies;
+        m_replies.clear();
+        for (QNetworkReply *reply : replies) {
+            if (reply)
+                reply->abort();
+        }
+        emit sharedScanChanged();
+        finishBackgroundSharedScan(false, tr("The background check reached its time limit."));
     }
-    finishSync(false, tr("Background sync reached its time limit. "
-                         "Completed files are kept; remaining work will be retried."));
-}
-
-void NextcloudClient::processNextSyncDirectory()
-{
-    if (!m_syncing)
-        return;
-    if (m_syncDirectories.isEmpty()) {
-        processNextSyncFile();
-        return;
-    }
-
-    const QString directory = m_syncDirectories.dequeue();
-    if (m_syncVisitedDirectories.contains(directory)) {
-        QTimer::singleShot(0, this, &NextcloudClient::processNextSyncDirectory);
-        return;
-    }
-    m_syncVisitedDirectories.insert(directory);
-
-    sendRequest(remoteUrl(directory, true), "PROPFIND", kListingBody, "1",
-                [this, directory](QNetworkReply *reply) {
-        const int status = reply->attribute(
-            QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (status == 404 && !directory.isEmpty()) {
-            m_syncDirectoryListings.insert(directory, QVariantList());
-            processNextSyncDirectory();
-            return;
-        }
-        if ((status != 200 && status != 207)
-            || reply->error() != QNetworkReply::NoError) {
-            const QString failure = status > 0
-                ? tr("Could not sync folder (HTTP %1).").arg(status)
-                : reply->errorString();
-            finishSync(false, failure);
-            return;
-        }
-
-        QVariantList entries;
-        QString failure;
-        if (!parseFiles(reply->readAll(), directory, &entries, &failure)) {
-            finishSync(false, failure);
-            return;
-        }
-        m_syncDirectoryListings.insert(directory, entries);
-        if (pathIsInSyncScope(directory))
-            m_syncObserved.insert(directory);
-
-        for (const QVariant &entryValue : entries) {
-            const QVariantMap entry = entryValue.toMap();
-            SyncItem item;
-            item.path = entry.value(QStringLiteral("path")).toString();
-            item.name = entry.value(QStringLiteral("name")).toString();
-            item.etag = entry.value(QStringLiteral("etag")).toString();
-            item.modified = entry.value(QStringLiteral("modified")).toString();
-            item.size = entry.value(QStringLiteral("size")).toULongLong();
-            item.isDirectory = entry.value(QStringLiteral("isDirectory")).toBool();
-
-            if (!pathIsInSyncScope(item.path))
-                continue;
-            m_syncObserved.insert(item.path);
-            if (item.isDirectory) {
-                updateManifestEntry(item, QString(), QString());
-                if (!m_syncVisitedDirectories.contains(item.path)
-                    && !m_syncDirectories.contains(item.path))
-                    m_syncDirectories.enqueue(item.path);
-            } else {
-                m_syncFiles.enqueue(item);
-            }
-        }
-
-        if (!saveManifest()) {
-            finishSync(false, tr("The offline file index could not be saved."));
-            return;
-        }
-        processNextSyncDirectory();
-    });
-}
-
-void NextcloudClient::processNextSyncFile()
-{
-    if (!m_syncing)
-        return;
-    if (m_syncFiles.isEmpty()) {
-        finishSync(true);
-        return;
-    }
-
-    const SyncItem item = m_syncFiles.dequeue();
-    const QJsonObject oldEntry = m_manifest.value(item.path).toObject();
-    const QString target = cachePath(item.path, item.name);
-    const QString localHash = fileHash(target);
-    const bool localMatches = !localHash.isEmpty()
-        && localHash == oldEntry.value(QStringLiteral("sha256")).toString();
-    const bool etagMatches = !item.etag.isEmpty()
-        && item.etag == oldEntry.value(QStringLiteral("etag")).toString();
-    const bool metadataMatches = oldEntry.contains(QStringLiteral("size"))
-        && oldEntry.contains(QStringLiteral("modified"))
-        && item.size == oldEntry.value(QStringLiteral("size")).toVariant().toULongLong()
-        && item.modified == oldEntry.value(QStringLiteral("modified")).toString();
-    if (localMatches && (etagMatches || (item.etag.isEmpty() && metadataMatches))) {
-        updateManifestEntry(item, target, localHash);
-        if (!saveManifest()) {
-            finishSync(false, tr("The offline file index could not be saved."));
-            return;
-        }
-        QTimer::singleShot(0, this, &NextcloudClient::processNextSyncFile);
-        return;
-    }
-
-    downloadFile(item.path, item.name, target, QByteArray(),
-                 [this, item, target](bool success, const QString &failure,
-                                      bool, const QByteArray &, bool) {
-        if (!success) {
-            finishSync(false, failure);
-            return;
-        }
-        const QString hash = fileHash(target);
-        if (hash.isEmpty()) {
-            finishSync(false, tr("The downloaded file could not be verified in the private cache."));
-            return;
-        }
-        updateManifestEntry(item, target, hash);
-        if (!saveManifest()) {
-            finishSync(false, tr("The offline file index could not be saved."));
-            return;
-        }
-        processNextSyncFile();
-    });
-}
-
-void NextcloudClient::finishSync(bool success, const QString &failure)
-{
-    if (!m_syncing)
-        return;
-    m_backgroundSyncDeadline.stop();
-    if (m_isBackgroundSync) {
-        m_downloadProgress.clear();
-        publishBackgroundProgress(true);
-    }
-    bool pinsChanged = false;
-    QLockFile pinLock(QDir(m_cacheRoot).filePath(QStringLiteral("pins.lock")));
-    if (success && !pinLock.tryLock(1000)) {
-        success = false;
-        setErrorMessage(tr("The offline list is busy; sync cleanup was skipped."));
-    }
-    if (success) {
-        QSettings settings;
-        settings.sync();
-        if (settings.status() != QSettings::NoError) {
-            success = false;
-            setErrorMessage(tr("The offline list could not be read; sync cleanup was skipped."));
-        } else if (settings.value(accountSetting(QStringLiteral("offline/pinRevision")), 0)
-                   .toULongLong() != m_syncPinRevision) {
-            success = false;
-            pinsChanged = true;
-            setErrorMessage(tr("The offline list changed during sync; another sync is queued."));
-        }
-    }
-    if (!success && !m_isBackgroundSync) {
-        QSettings settings;
-        settings.sync();
-        if (settings.status() == QSettings::NoError
-            && settings.value(accountSetting(QStringLiteral("offline/pinRevision")), 0)
-                   .toULongLong() != m_syncPinRevision)
-            pinsChanged = true;
-    }
-    if (success) {
-        const QJsonObject previousDirectories = m_cachedDirectories;
-        QJsonObject nextDirectories = m_cachedDirectories;
-        for (auto it = m_syncDirectoryListings.constBegin();
-             it != m_syncDirectoryListings.constEnd(); ++it) {
-            QJsonArray array;
-            const QVariantList entries = it.value().toList();
-            for (const QVariant &entry : entries)
-                array.append(QJsonObject::fromVariantMap(entry.toMap()));
-            nextDirectories.insert(it.key(), array);
-        }
-        m_cachedDirectories = nextDirectories;
-        if (!saveDirectoryCache()) {
-            m_cachedDirectories = previousDirectories;
-            success = false;
-        } else {
-            for (auto it = m_syncDirectoryListings.constBegin();
-                 it != m_syncDirectoryListings.constEnd(); ++it) {
-                m_directoryCache.insert(it.key(), it.value().toList());
-            }
-            emit recentFilesChanged();
-        }
-        if (success && !pruneDeletedCacheEntries())
-            success = false;
-        if (success && !pruneUnpinnedCacheEntries())
-            success = false;
-        if (success) {
-            QSettings settings;
-            settings.remove(accountSetting(QStringLiteral("offline/pinsDirty")));
-            settings.sync();
-            if (settings.status() != QSettings::NoError)
-                success = false;
-        }
-        if (success) {
-            const QString now =
-                QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-            setLastSync(now);
-            setSyncStatus(m_syncPins.isEmpty()
-                          ? QString() : tr("Offline files are up to date."));
-            setErrorMessage(QString());
-            if (m_syncPins.isEmpty() && !m_isBackgroundSync) {
-                m_scheduleRequested = false;
-                m_backgroundTask.stop(RuntimeManager::Task::StopFlag::Disable,
-                                      [this](const RuntimeManager::Error &error) {
-                    if (error.isError())
-                        reportBackgroundSchedulingError(error);
-                });
-            }
-        } else {
-            setSyncStatus(tr("Sync finished with a local cache error."));
-            setErrorMessage(tr("The remote sync completed, but local cache updates or "
-                               "deletion cleanup could not be fully committed."));
-        }
-    } else {
-        m_syncDirectoryListings.clear();
-        const QString reason = failure.isEmpty() ? m_errorMessage : failure;
-        setSyncStatus(tr("Sync did not complete; deletion cleanup was skipped. %1")
-                      .arg(reason));
-        setErrorMessage(reason);
-    }
-    QSettings settings;
-    settings.remove(accountSetting(QStringLiteral("offline/syncInProgress")));
-    settings.setValue(accountSetting(QStringLiteral("offline/syncComplete")), success);
-    settings.setValue(accountSetting(QStringLiteral("offline/syncFailed")),
-                      !success && !pinsChanged);
-    settings.sync();
-    if (settings.status() != QSettings::NoError) {
-        success = false;
-        setSyncStatus(tr("Sync finished, but its final state could not be saved."));
-        setErrorMessage(tr("The sync state could not be saved."));
-    }
-    m_syncDirectoryListings.clear();
-    setSyncing(false);
-    emit offlineListSyncedChanged();
-    if (pinLock.isLocked())
-        pinLock.unlock();
-    m_syncLock.reset();
-    emit filesChanged();
-    emit syncFinished(success);
-    if (success && !m_isBackgroundSync)
-        emit listingRefreshRequested();
-    if (pinsChanged && !m_isBackgroundSync)
-        queuePinReconciliation();
-    if (!m_isBackgroundSync && !pinMap().isEmpty())
-        configureBackgroundTask();
-}
-
-bool NextcloudClient::pruneUnpinnedCacheEntries()
-{
-    bool removedAllFiles = true;
-    const QStringList keys = m_manifest.keys();
-    for (const QString &path : keys) {
-        if (pathIsInSyncScope(path))
-            continue;
-        const QString relative = m_manifest.value(path).toObject()
-            .value(QStringLiteral("cache")).toString();
-        const QString localPath = relative.isEmpty() ? QString()
-            : QDir(m_cacheRoot).filePath(QStringLiteral("files/") + relative);
-        if (!localPath.isEmpty() && QFileInfo::exists(localPath)
-            && !QFile::remove(localPath)) {
-            removedAllFiles = false;
-            continue;
-        }
-        m_manifest.remove(path);
-    }
-    return removedAllFiles && saveManifest();
-}
-
-bool NextcloudClient::pruneDeletedCacheEntries()
-{
-    bool removedAllFiles = true;
-    const QStringList manifestKeys = m_manifest.keys();
-    for (const QString &path : manifestKeys) {
-        if (pathIsInSyncScope(path) && !m_syncObserved.contains(path)) {
-            const QString relative = m_manifest.value(path).toObject()
-                .value(QStringLiteral("cache")).toString();
-            const QString localPath = relative.isEmpty() ? QString()
-                : QDir(m_cacheRoot).filePath(QStringLiteral("files/") + relative);
-            if (!localPath.isEmpty() && QFileInfo::exists(localPath)
-                && !QFile::remove(localPath)) {
-                removedAllFiles = false;
-                continue;
-            }
-            m_manifest.remove(path);
-        }
-    }
-
-    const QStringList directories = m_cachedDirectories.keys();
-    for (const QString &path : directories) {
-        if (pathIsInSyncScope(path) && !m_syncObserved.contains(path)) {
-            m_cachedDirectories.remove(path);
-            m_directoryCache.remove(path);
-        }
-    }
-    return removedAllFiles && saveManifest() && saveDirectoryCache();
-}
-
-void NextcloudClient::updateManifestEntry(const SyncItem &item,
-                                          const QString &localPath,
-                                          const QString &hash)
-{
-    QJsonObject entry;
-    entry.insert(QStringLiteral("etag"), item.etag);
-    entry.insert(QStringLiteral("modified"), item.modified);
-    entry.insert(QStringLiteral("size"), static_cast<qint64>(item.size));
-    entry.insert(QStringLiteral("isDirectory"), item.isDirectory);
-    if (!item.isDirectory && !localPath.isEmpty()) {
-        entry.insert(QStringLiteral("cache"), QFileInfo(localPath).fileName());
-        entry.insert(QStringLiteral("sha256"), hash);
-    }
-    m_manifest.insert(item.path, entry);
 }
 
 void NextcloudClient::setBusy(bool value)

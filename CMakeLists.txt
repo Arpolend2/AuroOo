@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5)
-project(ru.arpolend.AuroOo VERSION 1.5.0 LANGUAGES CXX)
+project(ru.arpolend.AuroOo VERSION 2.0.0 LANGUAGES CXX)
 
 find_package(Qt5 COMPONENTS Core Gui Network Qml Quick DBus REQUIRED)
 find_package(Qt5LinguistTools REQUIRED)
@@ -19,6 +19,12 @@ add_executable(${PROJECT_NAME}
     src/main.cpp
     src/nextcloudclient.cpp
     src/nextcloudclient.h
+    src/syncplanner.cpp
+    src/syncplanner.h
+    src/sharedsnapshot.cpp
+    src/sharedsnapshot.h
+    src/sharedstate.cpp
+    src/sharedstate.h
     src/tokenstore.cpp
     src/tokenstore.h
     src/webdavparser.cpp
@@ -90,6 +96,8 @@ add_custom_target(distfiles SOURCES
     qml/NextcloudFiles.qml
     qml/pages/LoginPage.qml
     qml/pages/FilesPage.qml
+    qml/pages/StatusNotification.qml
+    qml/pages/StatusNotifications.js
     qml/pages/FileBrowserPanel.qml
     qml/pages/WheelScroll.qml
     qml/pages/UploadPicker.qml
@@ -102,6 +110,7 @@ add_custom_target(distfiles SOURCES
     tests/qmlwheel_tests.cpp
     tests/tokenlogin_tests.cpp
     tests/package_identity_tests.cmake
+    tests/run_qml_tests.cmake
     tests/qml/wheelfixture.qml
     src/tokenstore.cpp
     src/tokenstore.h
@@ -117,6 +126,19 @@ if(BUILD_PACKAGING_TESTS)
             "-DPACKAGE_ID=${PROJECT_NAME}"
             "-DPACKAGE_VERSION=${PROJECT_VERSION}"
             -P "${CMAKE_SOURCE_DIR}/tests/package_identity_tests.cmake")
+endif()
+
+option(BUILD_SYNC_PLANNER_TESTS "Build sync planner tests" OFF)
+if(BUILD_SYNC_PLANNER_TESTS)
+    find_package(Qt5 COMPONENTS Test REQUIRED)
+    enable_testing()
+    add_executable(syncplanner_tests
+        src/syncplanner.cpp src/syncplanner.h
+        src/sharedsnapshot.cpp src/sharedsnapshot.h
+        src/sharedstate.cpp src/sharedstate.h tests/syncplanner_tests.cpp)
+    target_include_directories(syncplanner_tests PRIVATE src)
+    target_link_libraries(syncplanner_tests Qt5::Core Qt5::Test)
+    add_test(NAME syncplanner_tests COMMAND syncplanner_tests)
 endif()
 
 option(BUILD_WEBDAV_PARSER_TESTS "Build focused WebDAV parser tests" OFF)
@@ -139,6 +161,9 @@ if(BUILD_TOKEN_LOGIN_TESTS)
     enable_testing()
     add_executable(tokenlogin_tests
         src/nextcloudclient.cpp src/nextcloudclient.h
+        src/syncplanner.cpp src/syncplanner.h
+        src/sharedsnapshot.cpp src/sharedsnapshot.h
+        src/sharedstate.cpp src/sharedstate.h
         src/tokenstore.cpp src/tokenstore.h
         src/webdavparser.cpp src/webdavparser.h
         tests/tokenlogin_tests.cpp
@@ -161,7 +186,9 @@ if(BUILD_QML_WHEEL_TESTS)
         RUSSIAN_CATALOG_PATH="${CMAKE_CURRENT_BINARY_DIR}/nextaurocloud_ru.qm")
     add_dependencies(qmlwheel_tests translations)
     target_link_libraries(qmlwheel_tests Qt5::Core Qt5::Gui Qt5::Qml Qt5::Quick Qt5::Test)
-    add_test(NAME qmlwheel_tests COMMAND qmlwheel_tests)
+    add_test(NAME qmlwheel_tests COMMAND ${CMAKE_COMMAND}
+        "-DTEST_EXECUTABLE=$<TARGET_FILE:qmlwheel_tests>"
+        -P "${CMAKE_SOURCE_DIR}/tests/run_qml_tests.cmake")
 
     # Keep native SplitView navigation in its own headless Qt process.
     add_executable(qmlnavigation_tests tests/qmlwheel_tests.cpp)
@@ -180,6 +207,9 @@ if(BUILD_SECURE_STORAGE_TESTS)
     add_executable(securestorage_tests
         src/nextcloudclient.cpp
         src/nextcloudclient.h
+        src/syncplanner.cpp src/syncplanner.h
+        src/sharedsnapshot.cpp src/sharedsnapshot.h
+        src/sharedstate.cpp src/sharedstate.h
         src/tokenstore.cpp
         src/tokenstore.h
         src/webdavparser.cpp

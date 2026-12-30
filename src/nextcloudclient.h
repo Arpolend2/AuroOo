@@ -22,6 +22,8 @@
 
 #include <functional>
 
+#include "sharedstate.h"
+
 class QNetworkReply;
 class QSaveFile;
 
@@ -62,6 +64,9 @@ class NextcloudClient : public QObject
     Q_PROPERTY(QVariantMap uploadProgress READ uploadProgress NOTIFY uploadProgressChanged)
     Q_PROPERTY(QVariantMap storageQuota READ storageQuota NOTIFY storageQuotaChanged)
     Q_PROPERTY(QString lastActiveDirectory READ lastActiveDirectory NOTIFY lastActiveDirectoryChanged)
+    Q_PROPERTY(bool sharedScanBusy READ sharedScanBusy NOTIFY sharedScanChanged)
+    Q_PROPERTY(QVariantList sharedSyncChanges READ sharedSyncChanges NOTIFY sharedScanChanged)
+    Q_PROPERTY(QString sharedLastSync READ sharedLastSync NOTIFY sharedScanChanged)
 
 public:
     explicit NextcloudClient(QObject *parent = nullptr,
@@ -91,6 +96,9 @@ public:
     QVariantMap uploadProgress() const;
     QVariantMap storageQuota() const;
     QString lastActiveDirectory() const;
+    bool sharedScanBusy() const;
+    QVariantList sharedSyncChanges() const;
+    QString sharedLastSync() const;
 
     Q_INVOKABLE QVariantList filesForPath(const QString &path) const;
     Q_INVOKABLE bool isPinned(const QString &path) const;
@@ -102,6 +110,8 @@ public:
     Q_INVOKABLE void browserLogin(const QString &serverAddress);
     Q_INVOKABLE void cancelBrowserLogin();
     void resumeLogin();
+    void requestOpenUri(const QUrl &uri);
+    void reportIntentServiceError(const QString &detail);
     Q_INVOKABLE void retryConnection();
     Q_INVOKABLE void logout();
     Q_INVOKABLE void loadDirectory(const QString &path);
@@ -113,10 +123,14 @@ public:
     Q_INVOKABLE void downloadToDevice(const QString &path);
     Q_INVOKABLE void uploadFile(const QString &directory, const QUrl &fileUrl);
     Q_INVOKABLE void syncNow();
+    Q_INVOKABLE void previewSharedSync();
+    Q_INVOKABLE void confirmSharedSync();
+    Q_INVOKABLE void cancelSharedReview();
     Q_INVOKABLE void checkConnection();
     Q_INVOKABLE void refreshQuota();
     Q_INVOKABLE void setLastActiveDirectory(const QString &path);
     Q_INVOKABLE void requestCoverUpload();
+    Q_INVOKABLE void openSharedSyncFolder();
 
     void runBackgroundSync();
 
@@ -146,18 +160,12 @@ signals:
     void storageQuotaChanged();
     void lastActiveDirectoryChanged();
     void coverUploadRequested();
+    void sharedScanChanged();
+    void sharedReviewReady();
+    void sharedSyncApplied();
 
 private:
     friend class TokenLoginTests;
-    struct SyncItem {
-        QString path;
-        QString name;
-        QString etag;
-        QString modified;
-        qulonglong size;
-        bool isDirectory;
-    };
-
     void setBusy(bool value);
     void setAuthenticated(bool value);
     void setRestoreOffline(bool value);
@@ -182,6 +190,7 @@ private:
     void pollBrowserLogin(const QUrl &base, const QUrl &endpoint, const QByteArray &token,
                           qint64 deadline, quint64 requestId);
     bool selectAccount();
+    bool purgeLegacyFileCache(QString *failure);
     QString accountSetting(const QString &key) const;
     QString tokenDirectory() const;
     void sendRequest(const QUrl &url,
@@ -195,9 +204,7 @@ private:
     QString secureStorePath() const;
     QString credentialsPath() const;
     void loadLocalState();
-    bool saveManifest();
     bool saveDirectoryCache();
-    bool saveOpenManifest();
     void sendMutationRequest(const QString &path, const QByteArray &method,
                              const QUrl &destination,
                              const std::function<void()> &onSuccess,
@@ -214,46 +221,54 @@ private:
     bool parseFiles(const QByteArray &response,
                     const QString &directory,
                     QVariantList *files,
-                    QString *failure) const;
+                    QString *failure,
+                    bool requireSelf = false,
+                    QByteArray *selfEtag = nullptr) const;
     QVariantMap parseResponse(QXmlStreamReader &xml) const;
     QUrl remoteUrl(const QString &path, bool isDirectory) const;
     bool isTrustedUrl(const QUrl &url) const;
-    QString cachePath(const QString &remotePath, const QString &name) const;
-    QString openedCachePath(const QString &remotePath, const QString &name) const;
-    bool openCachedUnpinnedFile(const QString &remotePath, const QString &name);
     QString fileHash(const QString &path) const;
-    QString cachedFilePath(const QString &remotePath) const;
-    bool cachedFileIsCurrent(const QString &remotePath) const;
     void downloadFile(const QString &remotePath,
                       const QString &name,
                       const QString &targetPath,
                       const QByteArray &ifNoneMatch,
                       const std::function<void(bool, const QString &, bool,
-                                               const QByteArray &, bool)> &handler);
+                                               const QByteArray &, bool)> &handler,
+                      const QByteArray &ifMatch = QByteArray(),
+                      qint64 maxBytes = -1);
     void setDownloadProgress(const QString &path, qint64 received, qint64 total);
     void updateBackgroundTaskState(RuntimeManager::Task::State state);
     void readBackgroundProgress();
     void refreshBackgroundActivity();
     void publishBackgroundProgress(bool force);
     bool openLocalFile(const QString &path);
+    bool openAvailableSharedFile(const QString &path, bool *found);
     QVariantMap pinMap() const;
     bool pathIsWithin(const QString &path, const QString &parent) const;
-    bool pathIsInSyncScope(const QString &path) const;
     QString parentPath(const QString &path) const;
     void configureBackgroundTask();
     void reportBackgroundSchedulingError(const RuntimeManager::Error &error);
-    void startSync();
     void backgroundSyncTimedOut();
-    void processNextSyncDirectory();
-    void processNextSyncFile();
-    void finishSync(bool success, const QString &failure = QString());
-    bool pruneDeletedCacheEntries();
-    bool pruneUnpinnedCacheEntries();
     void queuePinReconciliation();
-    void updateManifestEntry(const SyncItem &item,
-                             const QString &localPath,
-                             const QString &hash);
-    void openRemoteFile(const QString &path, const QString &name);
+    void scanNextSharedDirectory();
+    void finishSharedScan(const QString &error = QString());
+    void finishPinReconciliation();
+    QByteArray sharedSnapshotFingerprint() const;
+    void applyReviewedSharedSync();
+    void beginSharedScan();
+    void applyNextSharedRemoteDirectory();
+    void applyNextSharedUpload();
+    void applyNextSharedDelete();
+    void applyNextSharedRemoteDirectoryDelete();
+    void applyNextSharedDownload();
+    void applyNextSharedLocalDelete();
+    void applyNextSharedLocalDirectoryDelete();
+    bool recoverSharedRemoval(QString *failure);
+    bool prepareSharedRecovery(QString *recovery, QString *failure);
+    void startPendingPlaceholder();
+    void finishSharedApply(bool success, const QString &failure = QString());
+    void finishBackgroundSharedScan(bool success, const QString &failure = QString());
+    void readBackgroundSharedStatus();
 
     QNetworkAccessManager *m_network;
     RuntimeManager::Task m_backgroundTask;
@@ -261,7 +276,6 @@ private:
     QTimer m_backgroundProgressTimer;
     QTimer m_pinReconcileTimer;
     QTimer m_reconnectTimer;
-    QScopedPointer<QLockFile> m_syncLock;
     QScopedPointer<QLockFile> m_mutationLock;
     QElapsedTimer m_backgroundProgressThrottle;
     QList<QNetworkReply *> m_replies;
@@ -270,10 +284,7 @@ private:
     QByteArray m_authorizationHeader;
     QByteArray m_secureStorePasswordHash;
     QVariantMap m_directoryCache;
-    QVariantMap m_syncDirectoryListings;
-    QJsonObject m_manifest;
     QJsonObject m_cachedDirectories;
-    QJsonObject m_openManifest;
     QVariantMap m_downloadProgress;
     QVariantMap m_backgroundDownloadProgress;
     QVariantMap m_uploadProgress;
@@ -282,11 +293,6 @@ private:
     bool m_quotaRequestInFlight = false;
     bool m_quotaRefreshPending = false;
     QSet<QString> m_activeDownloads;
-    QQueue<QString> m_syncDirectories;
-    QQueue<SyncItem> m_syncFiles;
-    QSet<QString> m_syncVisitedDirectories;
-    QSet<QString> m_syncObserved;
-    QVariantMap m_syncPins;
     QString m_secureStoreRoot;
     QString m_pendingUsername;
     QString m_pendingPassword;
@@ -298,7 +304,6 @@ private:
     QString m_cacheRoot;
     QString m_accountId;
     quint64 m_requestId;
-    quint64 m_syncPinRevision;
     bool m_busy;
     bool m_authenticated;
     bool m_restoreOffline;
@@ -319,6 +324,33 @@ private:
     RuntimeManager::Task::State m_backgroundTaskState;
     QString m_secureStorageWarning;
     QString m_scheduleWarning;
+    QString m_sharedRoot;
+    bool m_sharedScanBusy = false;
+    QVariantList m_sharedChanges;
+    QVector<SyncPlanner::Change> m_sharedPlan;
+    QQueue<QString> m_sharedScanDirectories;
+    QSet<QString> m_sharedVisitedDirectories;
+    QMap<QString, SyncPlanner::Remote> m_sharedRemoteFiles;
+    QMap<QString, SyncPlanner::Remote> m_sharedRemoteDirectories;
+    QMap<QString, SyncPlanner::Local> m_sharedLocalFiles;
+    QSet<QString> m_sharedLocalDirectories;
+    SharedState::State m_sharedBase;
+    QScopedPointer<QLockFile> m_sharedApplyLock;
+    QByteArray m_sharedReviewFingerprint;
+    QByteArray m_sharedApprovedFingerprint;
+    quint64 m_sharedPinRevision = 0;
+    bool m_sharedApplyPending = false;
+    QQueue<SyncPlanner::Change> m_sharedRemoteDirectoryQueue;
+    QQueue<SyncPlanner::Change> m_sharedUploadQueue;
+    QQueue<SyncPlanner::Change> m_sharedDeleteQueue;
+    QQueue<SyncPlanner::Change> m_sharedRemoteDirectoryDeleteQueue;
+    QQueue<SyncPlanner::Change> m_sharedDownloadQueue;
+    QQueue<SyncPlanner::Change> m_sharedLocalDeleteQueue;
+    QQueue<SyncPlanner::Change> m_sharedLocalDirectoryDeleteQueue;
+    QUrl m_pendingOpenUri;
+    QString m_placeholderSelected;
+    QString m_openAfterReviewPath;
+    bool m_placeholderOpening = false;
 };
 
 #endif
