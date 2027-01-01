@@ -1,457 +1,215 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
-import Aurora.Controls 1.0
 
-Page {
+Dialog {
     id: page
     objectName: "syncReviewPage"
     allowedOrientations: Orientation.All
-    backNavigation: reviewSplitView.count === 0
+    forwardNavigation: false
+    backNavigation: !attachedToClient || !nextcloudClient.syncing
 
     property var changes: []
     property bool attachedToClient: false
-    property int selectedIndex: changes.length > 0 ? 0 : -1
     readonly property int changeCount: changes ? changes.length : 0
-    readonly property bool confirmationAvailable:
-        changeCount > 0 && conflictCount === 0
+    readonly property bool actionAvailable:
+        changeCount > 0
         && (!attachedToClient || (!nextcloudClient.sharedScanBusy
+                                  && !nextcloudClient.syncing
+                                  && !nextcloudClient.backgroundSyncing
                                   && nextcloudClient.sharedSyncChanges.length > 0))
-    readonly property int conflictCount: {
-        var count = 0
-        for (var i = 0; i < page.changeCount; ++i) {
-            if (page.changes[i].action === "conflict")
-                ++count
-        }
-        return count
-    }
-    readonly property var selectedChange: selectedIndex >= 0
-                                          && selectedIndex < changeCount
-                                          ? changes[selectedIndex] : null
+    canAccept: actionAvailable
+    signal closeRequested()
 
-    signal accepted()
-    signal rejected()
-
-    onAccepted: {
-        if (attachedToClient)
-            nextcloudClient.confirmSharedSync()
-    }
+    onAccepted: if (attachedToClient) nextcloudClient.confirmSharedSync()
     onRejected: {
-        if (attachedToClient) {
-            nextcloudClient.cancelSharedReview()
-            pageStack.pop()
-        }
+        if (attachedToClient) nextcloudClient.cancelSharedReview()
+        closeRequested()
     }
-
     Connections {
         target: page.attachedToClient ? nextcloudClient : null
         onSharedReviewReady: page.changes = nextcloudClient.sharedSyncChanges
-        onSharedSyncApplied: {
-            if (pageStack.currentPage === page)
-                pageStack.pop()
-        }
+        onSharedSyncApplied: page.closeRequested()
     }
-
-    onChangesChanged: {
-        if (changeCount === 0)
-            selectedIndex = -1
-        else if (selectedIndex < 0 || selectedIndex >= changeCount)
-            selectedIndex = 0
-    }
-
-    function actionLabel(action) {
-        switch (String(action || "")) {
-        case "create-placeholder": return qsTr("Create placeholder on device")
-        case "download-pinned": return qsTr("Download pinned file to device")
-        case "adopt-placeholder": return qsTr("Restore placeholder sync record")
-        case "update-placeholder": return qsTr("Update local placeholder")
-        case "download": return qsTr("Download to device")
-        case "upload": return qsTr("Upload to server")
-        case "delete-local": return qsTr("Delete from device")
-        case "delete-remote": return qsTr("Delete from server")
-        case "remove-missing-record": return qsTr("Remove deleted file's sync record")
-        case "restore-remote-conflict": return qsTr("Keep changed server file")
-        case "restore-local-conflict": return qsTr("Keep changed device file")
-        case "preserve-both-conflict": return qsTr("Keep both changed versions")
-        case "conflict": return qsTr("Conflicting changes")
-        case "create-local-directory": return qsTr("Create folder on device")
-        case "adopt-directory": return qsTr("Record existing folder")
-        case "create-remote-directory": return qsTr("Create folder on server")
-        case "delete-local-directory": return qsTr("Delete folder from device")
-        case "delete-remote-directory": return qsTr("Delete folder from server")
-        case "remove-missing-directory-record": return qsTr("Remove deleted folder's sync record")
-        default: return qsTr("Unknown change type: %1").arg(String(action))
-        }
-    }
-
-    function actionDescription(action) {
-        switch (String(action || "")) {
+    function actionLabel(change) {
+        switch (String(change.action || "")) {
         case "create-placeholder":
-            return qsTr("Creates a local placeholder without downloading file contents.")
+        case "create-local-directory": return qsTr("Create on device")
+        case "create-remote-directory": return qsTr("Create on server")
         case "download-pinned":
-            return qsTr("Downloads this pinned file to the shared folder.")
-        case "adopt-placeholder":
-            return qsTr("Records an existing verified placeholder for synchronization.")
-        case "update-placeholder":
-            return qsTr("Refreshes the local placeholder using server metadata.")
-        case "download":
-            return qsTr("Downloads the server copy to this device.")
-        case "upload":
-            return qsTr("Uploads this device's copy to the server.")
+        case "download": return qsTr("Download")
+        case "upload": return qsTr("Upload")
+        case "update-placeholder": return qsTr("Update")
         case "delete-local":
-            return qsTr("Removes the file from the shared folder and keeps a copy in the app's recovery storage.")
+        case "delete-local-directory": return qsTr("Delete from device")
         case "delete-remote":
-            return qsTr("Deletes the remote copy from the server.")
+        case "delete-remote-directory": return qsTr("Delete from server")
         case "remove-missing-record":
-            return qsTr("Both copies are absent. Removes the outdated synchronization record.")
-        case "restore-remote-conflict":
-            return qsTr("The local copy was deleted while the server copy changed. Restores the server file as a placeholder.")
-        case "restore-local-conflict":
-            return qsTr("The server copy was deleted while the local copy changed. Restores the local file on the server.")
-        case "preserve-both-conflict":
-            return qsTr("Keeps the changed local version as a separate file and downloads the server version. The separate file is offered for upload during the next review.")
+        case "remove-missing-directory-record": return qsTr("Remove record")
+        case "adopt-placeholder":
+        case "adopt-directory": return qsTr("Record")
+        case "restore-remote-conflict": return qsTr("Restore on device")
+        case "restore-local-conflict": return qsTr("Restore on server")
+        case "preserve-both-conflict": return qsTr("Keep both")
         case "conflict":
-            return qsTr("The local and server versions differ. This conflict is not resolved automatically.")
-        case "create-local-directory":
-            return qsTr("Creates this folder on the device.")
-        case "adopt-directory":
-            return qsTr("Records the existing folder on both sides for synchronization.")
-        case "create-remote-directory":
-            return qsTr("Creates this folder on the server.")
-        case "delete-local-directory":
-            return qsTr("Deletes this folder from the device.")
-        case "delete-remote-directory":
-            return qsTr("Deletes this folder from the server after checking that it is empty. Server-side deletion is recursive.")
-        case "remove-missing-directory-record":
-            return qsTr("Both folders are absent. Removes the outdated synchronization record.")
-        default:
-            return qsTr("Unknown change. Review it before proceeding.")
+            if (change.replaceLocalFolder) return qsTr("Replace on device")
+            if (change.restoreMissingOpenedFile) return qsTr("Restore on server")
+            return qsTr("Conflict")
+        default: return qsTr("Unknown")
         }
     }
-
-    function isConflict(action) {
-        return String(action || "") === "conflict"
+    function actionColor(change) {
+        var action = String(change.action || "")
+        if (action === "conflict" || action === "preserve-both-conflict")
+            return "#ffcc00"
+        if (action.indexOf("delete-") === 0)
+            return Theme.errorColor
+        if (action.indexOf("create-") === 0 || action.indexOf("restore-") === 0)
+            return "#35c759"
+        if (action.indexOf("adopt-") === 0 || action.indexOf("remove-") === 0)
+            return Theme.secondaryColor
+        if (action === "upload")
+            return "#0a84ff"
+        if (action === "download" || action === "download-pinned")
+            return "#64d2ff"
+        if (action === "update-placeholder")
+            return "#bf8aff"
+        return Theme.highlightColor
     }
+    Item {
+        id: actions
+        objectName: "syncReviewActions"
+        width: parent.width
+        height: Theme.itemSizeMedium
 
-    function selectChange(index) {
-        selectedIndex = index
-        if (!reviewSplitView.multiPanel && reviewSplitView.count === 1)
-            reviewSplitView.push(detailsPanel, {}, 4, SplitView.Animated)
-    }
-
-    function returnToChanges() {
-        if (reviewSplitView.count > 1)
-            reviewSplitView.pop(reviewSplitView.get(0), SplitView.Animated)
-    }
-
-    SplitView {
-        id: reviewSplitView
-        objectName: "syncReviewSplitView"
-        anchors.fill: parent
-
-        readonly property bool multiPanel:
-            (page.orientation & Orientation.LandscapeMask) !== 0
-
-        function updateDisplayMode() {
-            setMinActiveItems(1, SplitView.Immediate)
-            setMaxActiveItems(multiPanel ? 2 : 1, SplitView.Immediate)
-        }
-
-        onMultiPanelChanged: {
-            updateDisplayMode()
-            if (multiPanel && count === 1)
-                push(detailsPanel, {}, 4, SplitView.Immediate)
-        }
-
-        Component.onCompleted: {
-            updateDisplayMode()
-            push(changesPanel, {}, 4, SplitView.Immediate)
-            if (multiPanel)
-                push(detailsPanel, {}, 4, SplitView.Immediate)
-        }
-
-        Component {
-            id: changesPanel
-
-            Item {
-                objectName: "syncChangesPanel"
-
-                Column {
-                    id: changesHeader
-                    x: Theme.horizontalPageMargin
-                    y: Theme.paddingLarge
-                    width: parent.width - 2 * Theme.horizontalPageMargin
-                    spacing: Theme.paddingSmall
-
-                    Label {
-                        width: parent.width
-                        font.pixelSize: Theme.fontSizeLarge
-                        text: qsTr("Review synchronization changes")
-                    }
-
-                    Label {
-                        width: parent.width
-                        font.pixelSize: Theme.fontSizeSmall
-                        color: Theme.secondaryColor
-                        text: qsTr("Changes to review: %1").arg(page.changeCount)
-                    }
-
-                    Label {
-                        width: parent.width
-                        visible: page.conflictCount > 0
-                        font.pixelSize: Theme.fontSizeSmall
-                        color: Theme.errorColor
-                        text: qsTr("Conflicts: %1").arg(page.conflictCount)
-                    }
-
-                    Label {
-                        width: parent.width
-                        visible: page.attachedToClient && nextcloudClient.errorMessage.length > 0
-                        wrapMode: Text.Wrap
-                        color: Theme.errorColor
-                        text: page.attachedToClient ? nextcloudClient.errorMessage : ""
-                    }
-                }
-
-                SilicaListView {
-                    id: changesList
-                    objectName: "syncChangesList"
-                    anchors {
-                        top: changesHeader.bottom
-                        topMargin: Theme.paddingMedium
-                        left: parent.left
-                        right: parent.right
-                        bottom: listActions.top
-                    }
-                    clip: true
-                    model: page.changes
-
-                    delegate: ListItem {
-                        objectName: "syncChange:" + index
-                        width: changesList.width
-                        contentHeight: actionLabel.implicitHeight
-                                       + pathLabel.implicitHeight
-                                       + 3 * Theme.paddingSmall
-                        highlighted: index === page.selectedIndex
-                        onClicked: page.selectChange(index)
-
-                        Column {
-                            anchors {
-                                left: parent.left
-                                right: parent.right
-                                verticalCenter: parent.verticalCenter
-                                leftMargin: Theme.horizontalPageMargin
-                                rightMargin: Theme.horizontalPageMargin
-                            }
-                            spacing: Theme.paddingSmall
-
-                            Label {
-                                id: actionLabel
-                                width: parent.width
-                                wrapMode: Text.Wrap
-                                color: page.isConflict(modelData.action)
-                                       ? Theme.errorColor : Theme.highlightColor
-                                text: page.actionLabel(modelData.action)
-                            }
-
-                            Label {
-                                id: pathLabel
-                                width: parent.width
-                                wrapMode: Text.Wrap
-                                font.pixelSize: Theme.fontSizeExtraSmall
-                                color: Theme.secondaryColor
-                                text: modelData.path
-                            }
-                        }
-                    }
-
-                    Label {
-                        anchors.centerIn: parent
-                        width: parent.width - 2 * Theme.horizontalPageMargin
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.Wrap
-                        color: Theme.secondaryColor
-                        visible: page.changeCount === 0
-                        text: qsTr("No changes to review.")
-                    }
-
-                    VerticalScrollDecorator {}
-                }
-
-                Row {
-                    id: listActions
-                    objectName: "syncReviewListActions"
-                    visible: !reviewSplitView.multiPanel && reviewSplitView.count === 1
-                    anchors {
-                        left: parent.left
-                        right: parent.right
-                        bottom: parent.bottom
-                        leftMargin: Theme.horizontalPageMargin
-                        rightMargin: Theme.horizontalPageMargin
-                        bottomMargin: Theme.paddingMedium
-                    }
-                    spacing: Theme.paddingSmall
-                    height: visible ? Math.max(cancelButton.height, confirmButton.height) : 0
-
-                    Button {
-                        id: cancelButton
-                        objectName: "cancelSyncReviewFromList"
-                        width: (parent.width - parent.spacing) / 2
-                        text: qsTr("Cancel")
-                        onClicked: page.rejected()
-                    }
-
-                    Button {
-                        id: confirmButton
-                        objectName: "confirmSyncChanges"
-                        width: (parent.width - parent.spacing) / 2
-                        text: qsTr("Confirm changes")
-                        enabled: page.confirmationAvailable
-                        onClicked: page.accepted()
-                    }
-                }
+        BackgroundItem {
+            objectName: "cancelSyncReview"
+            width: parent.width / 2
+            height: parent.height
+            enabled: !page.attachedToClient || !nextcloudClient.syncing
+            onClicked: page.rejected()
+            Label {
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.horizontalPageMargin
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - Theme.horizontalPageMargin
+                text: qsTr("Cancel")
+                color: Theme.highlightColor
+                opacity: parent.enabled ? 1 : Theme.opacityLow
+                truncationMode: TruncationMode.Fade
             }
         }
+        BackgroundItem {
+            objectName: "confirmSyncChanges"
+            x: parent.width / 2
+            width: parent.width / 2
+            height: parent.height
+            enabled: page.actionAvailable
+            onClicked: page.accepted()
+            Label {
+                objectName: "confirmSyncChangesLabel"
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.horizontalPageMargin
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - Theme.horizontalPageMargin
+                horizontalAlignment: Text.AlignRight
+                text: qsTr("Apply")
+                color: Theme.highlightColor
+                opacity: parent.enabled ? 1 : Theme.opacityLow
+                truncationMode: TruncationMode.Fade
+            }
+        }
+    }
 
-        Component {
-            id: detailsPanel
-
-            Item {
-                objectName: "syncChangeDetailsPanel"
-
-                Row {
-                    id: detailsHeader
-                    anchors {
-                        top: parent.top
-                        left: parent.left
-                        right: parent.right
-                        topMargin: Theme.paddingSmall
-                        leftMargin: Theme.horizontalPageMargin
-                        rightMargin: Theme.horizontalPageMargin
-                    }
-                    height: Theme.itemSizeMedium
-                    spacing: Theme.paddingSmall
-
-                    IconButton {
-                        id: backToChangesButton
-                        objectName: "backToChanges"
-                        width: visible ? Theme.iconSizeMedium : 0
-                        visible: !reviewSplitView.multiPanel
-                                 && reviewSplitView.count > 1
-                        icon.source: "image://theme/icon-m-back"
-                        Accessible.name: qsTr("Back to changes")
-                        onClicked: page.returnToChanges()
-                    }
-
+    SilicaListView {
+        id: changesList
+        objectName: "syncChangesList"
+        anchors.top: actions.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        clip: true
+        model: page.changes
+        header: Item {
+            width: changesList.width
+            height: errorLabel.visible ? errorLabel.height + 2 * Theme.paddingSmall : 0
+            Label {
+                id: errorLabel
+                x: Theme.horizontalPageMargin
+                y: Theme.paddingSmall
+                width: parent.width - 2 * x
+                visible: page.attachedToClient && nextcloudClient.errorMessage.length > 0
+                wrapMode: Text.Wrap
+                color: Theme.errorColor
+                text: page.attachedToClient ? nextcloudClient.errorMessage : ""
+            }
+        }
+        delegate: Item {
+            id: changeItem
+            property var change: modelData
+            property int changeIndex: index
+            objectName: "syncChange:" + index
+            width: changesList.width
+            height: content.height + 2 * Theme.paddingSmall
+            Column {
+                id: content
+                x: Theme.horizontalPageMargin
+                y: Theme.paddingSmall
+                width: parent.width - 2 * x
+                spacing: Theme.paddingSmall
+                Item {
+                    width: parent.width
+                    height: Math.max(changePath.height, changeAction.height)
                     Label {
-                        width: parent.width - (backToChangesButton.visible
-                                               ? backToChangesButton.width
-                                                 + detailsHeader.spacing : 0)
-                        anchors.verticalCenter: parent.verticalCenter
-                        font.pixelSize: Theme.fontSizeLarge
-                        text: qsTr("Change details")
+                        id: changePath
+                        objectName: "syncChangePath:" + changeItem.changeIndex
+                        width: parent.width * 0.6 - Theme.paddingSmall
+                        elide: Text.ElideRight
+                        wrapMode: Text.NoWrap
+                        font.pixelSize: Theme.fontSizeSmall
+                        textFormat: Text.PlainText
+                        text: changeItem.change.path
+                    }
+                    Label {
+                        id: changeAction
+                        objectName: "syncChangeAction:" + changeItem.changeIndex
+                        anchors.right: parent.right
+                        width: parent.width * 0.4
+                        horizontalAlignment: Text.AlignRight
+                        wrapMode: Text.Wrap
+                        font.pixelSize: Theme.fontSizeSmall
+                        color: page.actionColor(changeItem.change)
+                        text: page.actionLabel(changeItem.change)
                     }
                 }
-
-                SilicaFlickable {
-                    id: detailsFlickable
-                    anchors {
-                        top: detailsHeader.bottom
-                        left: parent.left
-                        right: parent.right
-                        bottom: detailActions.top
-                    }
-                    contentHeight: detailsContent.height
-                    clip: true
-
-                    Column {
-                        id: detailsContent
-                        x: Theme.horizontalPageMargin
-                        width: parent.width - 2 * Theme.horizontalPageMargin
-                        spacing: Theme.paddingMedium
-
+                Repeater {
+                    model: changeItem.change.copyLocations || []
+                    Item {
+                        width: content.width
+                        height: Math.max(copyPath.height, copyAction.height)
                         Label {
-                            width: parent.width
-                            visible: page.selectedChange !== null
-                            wrapMode: Text.Wrap
-                            color: page.selectedChange
-                                   && page.isConflict(page.selectedChange.action)
-                                   ? Theme.errorColor : Theme.highlightColor
-                            font.pixelSize: Theme.fontSizeMedium
-                            text: page.selectedChange
-                                  ? page.actionLabel(page.selectedChange.action) : ""
+                            id: copyPath
+                            objectName: "syncCopyPath:" + changeItem.changeIndex + ":" + index
+                            width: parent.width * 0.6 - Theme.paddingSmall
+                            elide: Text.ElideRight
+                            wrapMode: Text.NoWrap
+                            font.pixelSize: Theme.fontSizeSmall
+                            textFormat: Text.PlainText
+                            text: modelData
                         }
-
                         Label {
-                            width: parent.width
-                            visible: page.selectedChange !== null
+                            id: copyAction
+                            anchors.right: parent.right
+                            width: parent.width * 0.4
+                            horizontalAlignment: Text.AlignRight
                             wrapMode: Text.Wrap
                             font.pixelSize: Theme.fontSizeSmall
-                            text: page.selectedChange ? page.selectedChange.path : ""
+                            color: "#ffcc00"
+                            text: qsTr("Copy")
                         }
-
-                        Label {
-                            width: parent.width
-                            visible: page.selectedChange !== null
-                            wrapMode: Text.Wrap
-                            color: Theme.secondaryColor
-                            text: page.selectedChange
-                                  ? page.actionDescription(page.selectedChange.action) : ""
-                        }
-
-                        Label {
-                            width: parent.width
-                            visible: page.selectedChange === null
-                            wrapMode: Text.Wrap
-                            color: Theme.secondaryColor
-                            text: qsTr("Choose a change to view details.")
-                        }
-
-                        Label {
-                            objectName: "syncConflictWarning"
-                            width: parent.width
-                            visible: page.selectedChange !== null
-                                     && page.isConflict(page.selectedChange.action)
-                            wrapMode: Text.Wrap
-                            color: Theme.errorColor
-                            text: qsTr("The local and server versions differ. This conflict is not resolved automatically.")
-                        }
-                    }
-
-                    VerticalScrollDecorator {}
-                }
-
-                Row {
-                    id: detailActions
-                    objectName: "syncReviewDetailActions"
-                    anchors {
-                        left: parent.left
-                        right: parent.right
-                        bottom: parent.bottom
-                        leftMargin: Theme.horizontalPageMargin
-                        rightMargin: Theme.horizontalPageMargin
-                        bottomMargin: Theme.paddingMedium
-                    }
-                    spacing: Theme.paddingSmall
-                    height: Math.max(detailCancelButton.height, detailConfirmButton.height)
-
-                    Button {
-                        id: detailCancelButton
-                        objectName: "cancelSyncReviewFromDetails"
-                        width: (parent.width - parent.spacing) / 2
-                        text: qsTr("Cancel")
-                        onClicked: page.rejected()
-                    }
-
-                    Button {
-                        id: detailConfirmButton
-                        objectName: "confirmSyncChangesFromDetails"
-                        width: (parent.width - parent.spacing) / 2
-                        text: qsTr("Confirm changes")
-                        enabled: page.confirmationAvailable
-                        onClicked: page.accepted()
                     }
                 }
             }
         }
+        VerticalScrollDecorator {}
     }
 }

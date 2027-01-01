@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.5)
 project(ru.arpolend.AuroOo VERSION 2.0.0 LANGUAGES CXX)
 
-find_package(Qt5 COMPONENTS Core Gui Network Qml Quick DBus REQUIRED)
+find_package(Qt5 COMPONENTS Core Gui Network Qml Quick DBus Concurrent REQUIRED)
 find_package(Qt5LinguistTools REQUIRED)
 qt5_add_translation(TRANSLATION_FILES translations/nextaurocloud_ru.ts)
 add_custom_target(translations ALL DEPENDS ${TRANSLATION_FILES})
@@ -53,6 +53,7 @@ target_link_libraries(${PROJECT_NAME}
     Qt5::Qml
     Qt5::Quick
     Qt5::DBus
+    Qt5::Concurrent
     ${AURORA_LDFLAGS}
     runtime-manager-qt5
 )
@@ -170,7 +171,7 @@ if(BUILD_TOKEN_LOGIN_TESTS)
     )
     target_include_directories(tokenlogin_tests PRIVATE src ${AURORA_INCLUDE_DIRS})
     target_link_libraries(tokenlogin_tests
-        Qt5::Core Qt5::Gui Qt5::Network Qt5::Qml Qt5::Quick Qt5::DBus Qt5::Test
+        Qt5::Core Qt5::Gui Qt5::Network Qt5::Qml Qt5::Quick Qt5::DBus Qt5::Concurrent Qt5::Test
         ${AURORA_LDFLAGS} runtime-manager-qt5
     )
     add_test(NAME tokenlogin_tests COMMAND tokenlogin_tests)
@@ -218,7 +219,7 @@ if(BUILD_SECURE_STORAGE_TESTS)
     )
     target_include_directories(securestorage_tests PRIVATE src ${AURORA_INCLUDE_DIRS})
     target_link_libraries(securestorage_tests
-        Qt5::Core Qt5::Gui Qt5::Network Qt5::Qml Qt5::Quick Qt5::DBus Qt5::Test
+        Qt5::Core Qt5::Gui Qt5::Network Qt5::Qml Qt5::Quick Qt5::DBus Qt5::Concurrent Qt5::Test
         ${AURORA_LDFLAGS} runtime-manager-qt5
     )
     add_test(NAME securestorage_tests COMMAND securestorage_tests)

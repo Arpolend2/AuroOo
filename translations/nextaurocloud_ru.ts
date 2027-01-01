@@ -8,12 +8,12 @@
         <translation>Файлы</translation>
     </message>
     <message>
-        <source>Connecting…</source>
-        <translation>Подключение…</translation>
-    </message>
-    <message>
         <source>Retry connection</source>
         <translation>Повторить подключение</translation>
+    </message>
+    <message>
+        <source>Retry</source>
+        <translation>Повторить</translation>
     </message>
     <message>
         <source>Upload</source>
@@ -24,16 +24,8 @@
         <translation>Синхронизировать</translation>
     </message>
     <message>
-        <source>Last synced: %1</source>
-        <translation>Последняя синхронизация: %1</translation>
-    </message>
-    <message>
-        <source>Not synced yet</source>
-        <translation>Ещё не синхронизировано</translation>
-    </message>
-    <message>
-        <source>More</source>
-        <translation>Ещё</translation>
+        <source>Account</source>
+        <translation>Аккаунт</translation>
     </message>
     <message>
         <source>Sign out</source>
@@ -52,16 +44,16 @@
         <translation>%1 ГБ занято</translation>
     </message>
     <message>
-        <source>Session status</source>
-        <translation>Состояние сеанса</translation>
-    </message>
-    <message>
         <source>Synchronization</source>
         <translation>Синхронизация</translation>
     </message>
     <message>
         <source>Storage warning</source>
         <translation>Предупреждение хранилища</translation>
+    </message>
+    <message>
+        <source>Warning</source>
+        <translation>Предупреждение</translation>
     </message>
     <message>
         <source>Error</source>
@@ -82,6 +74,28 @@
 </context>
 <context>
     <name>SyncReviewPage</name>
+    <message><source>Create on device</source><translation>Создать на устройстве</translation></message>
+    <message><source>Create on server</source><translation>Создать на сервере</translation></message>
+    <message><source>Download</source><translation>Скачать</translation></message>
+    <message><source>Upload</source><translation>Загрузить</translation></message>
+    <message><source>Update</source><translation>Обновить</translation></message>
+    <message><source>Remove record</source><translation>Удалить запись</translation></message>
+    <message><source>Record</source><translation>Учесть</translation></message>
+    <message><source>Restore on device</source><translation>Восстановить на устройстве</translation></message>
+    <message><source>Restore on server</source><translation>Восстановить на сервере</translation></message>
+    <message><source>Keep both</source><translation>Сохранить обе</translation></message>
+    <message><source>Replace on device</source><translation>Заменить на устройстве</translation></message>
+    <message><source>Conflict</source><translation>Конфликт</translation></message>
+    <message><source>Unknown</source><translation>Неизвестно</translation></message>
+    <message><source>Copy</source><translation>Копия</translation></message>
+    <message>
+        <source>The missing server file will be restored from the opened copy on this device.</source>
+        <translation>Отсутствующий файл на сервере будет восстановлен из открытой копии на устройстве.</translation>
+    </message>
+    <message>
+        <source>The server file will replace this device's folder. The folder will be moved to .AuroOo-recovery next to the shared folder; placeholders do not contain file contents.</source>
+        <translation>Серверный файл заменит папку на устройстве. Папка будет перемещена в .AuroOo-recovery рядом с общей папкой; заглушки не содержат данные файлов.</translation>
+    </message>
     <message>
         <source>Download pinned file to device</source>
         <translation>Скачать закреплённый файл на устройство</translation>
@@ -123,8 +137,8 @@
         <translation>Отмена</translation>
     </message>
     <message>
-        <source>Confirm changes</source>
-        <translation>Подтвердить изменения</translation>
+        <source>Apply</source>
+        <translation>Применить</translation>
     </message>
     <message>
         <source>Create placeholder on device</source>
@@ -163,8 +177,8 @@
         <translation>Сохранить обе изменённые версии</translation>
     </message>
     <message>
-        <source>Keeps the changed local version as a separate file and downloads the server version. The separate file is offered for upload during the next review.</source>
-        <translation>Сохраняет изменённую локальную версию отдельным файлом и загружает серверную. При следующей проверке отдельный файл будет предложен для отправки.</translation>
+        <source>Keeps and uploads the changed local version separately and downloads the server version.</source>
+        <translation>Сохраняет изменённую локальную версию отдельным файлом, отправляет её на сервер и загружает серверную версию.</translation>
     </message>
     <message>
         <source>The local copy was deleted while the server copy changed. Restores the server file as a placeholder.</source>
@@ -251,8 +265,14 @@
         <translation>Удаляет копию с сервера.</translation>
     </message>
     <message>
-        <source>The local and server versions differ. This conflict is not resolved automatically.</source>
-        <translation>Локальная версия отличается от серверной. Этот конфликт не разрешается автоматически.</translation>
+        <source>The local and server versions differ. Some conflicts require further review.</source>
+        <translation>Локальная версия отличается от серверной. Некоторые конфликты требуют дополнительной проверки.</translation>
+    </message>
+    <message>
+        <source>Copies on this device:
+%1</source>
+        <translation>Копии на этом устройстве:
+%1</translation>
     </message>
     <message>
         <source>Creates this folder on the device.</source>
@@ -427,6 +447,86 @@
 <context>
     <name>NextcloudClient</name>
     <message>
+        <source>Could not persist the independent copy journal.</source>
+        <translation>Не удалось сохранить журнал отдельной копии.</translation>
+    </message>
+    <message>
+        <source>Could not persist the independent copy journal directory.</source>
+        <translation>Не удалось сохранить каталог журнала отдельной копии.</translation>
+    </message>
+    <message>
+        <source>Could not create an opened file snapshot.</source>
+        <translation>Не удалось создать снимок открытого файла.</translation>
+    </message>
+    <message>
+        <source>Could not persist an opened file snapshot.</source>
+        <translation>Не удалось сохранить снимок открытого файла.</translation>
+    </message>
+    <message>
+        <source>Could not persist an opened file snapshot directory.</source>
+        <translation>Не удалось сохранить каталог снимков открытых файлов.</translation>
+    </message>
+    <message>
+        <source>Could not read the independent copy journal.</source>
+        <translation>Не удалось прочитать журнал отдельной копии.</translation>
+    </message>
+    <message>
+        <source>The independent copy journal is invalid.</source>
+        <translation>Журнал отдельной копии повреждён.</translation>
+    </message>
+    <message>
+        <source>Could not verify the independent copy snapshot: %1</source>
+        <translation>Не удалось проверить снимок отдельной копии: %1</translation>
+    </message>
+    <message>
+        <source>Could not verify the uploaded branch; its journal was retained.</source>
+        <translation>Не удалось проверить загруженную версию; её журнал сохранён.</translation>
+    </message>
+    <message>
+        <source>The independent branch could not be verified. No file was overwritten; the snapshot and journal were retained for retry. %1</source>
+        <translation>Не удалось проверить отдельную версию. Файлы не перезаписаны; снимок и журнал сохранены для повторной попытки. %1</translation>
+    </message>
+    <message>
+        <source>An opened file has a file/folder type conflict. Review the path again.</source>
+        <translation>Открытый файл конфликтует с папкой по тому же пути. Проверьте путь ещё раз.</translation>
+    </message>
+    <message>
+        <source>An opened file has a file/folder type conflict. No conflicting path was replaced.</source>
+        <translation>Открытый файл конфликтует с папкой по тому же пути. Конфликтующий объект не заменён.</translation>
+    </message>
+    <message>
+        <source>The opened file has not been safely published in the shared folder. Its publication request was retained.</source>
+        <translation>Открытый файл не удалось безопасно сохранить в общем каталоге. Запрос на сохранение оставлен для повторной попытки.</translation>
+    </message>
+    <message>
+        <source>Local files changed after review. Review the changes again.</source>
+        <translation>Локальные файлы изменились после просмотра. Проверьте изменения ещё раз.</translation>
+    </message>
+    <message>
+        <source>A conflicting folder contains placeholders that cannot be moved safely.</source>
+        <translation>Конфликтующая папка содержит заглушки, которые нельзя безопасно переместить.</translation>
+    </message>
+    <message>
+        <source>The conflict destination already exists.</source>
+        <translation>Путь для конфликтующей копии уже существует.</translation>
+    </message>
+    <message>
+        <source>Several previously opened copies need review: %1</source>
+        <translation>Необходимо проверить несколько ранее открытых копий: %1</translation>
+    </message>
+    <message>
+        <source>The previously opened copy is missing or unsafe: %1</source>
+        <translation>Ранее открытая копия отсутствует или небезопасна: %1</translation>
+    </message>
+    <message>
+        <source>This file is already being opened.</source>
+        <translation>Этот файл уже открывается.</translation>
+    </message>
+    <message>
+        <source>The file opening lock could not be checked.</source>
+        <translation>Не удалось проверить блокировку открытия файла.</translation>
+    </message>
+    <message>
         <source>Could not safely open the old file cache.</source>
         <translation>Не удалось безопасно открыть старый кэш файлов.</translation>
     </message>
@@ -497,10 +597,6 @@
     <message>
         <source>Sign in and connect to open the selected placeholder.</source>
         <translation>Войдите и подключитесь к серверу, чтобы открыть выбранную заглушку.</translation>
-    </message>
-    <message>
-        <source>Could not receive files while the app is running: %1</source>
-        <translation>Не удалось включить приём файлов в работающем приложении: %1</translation>
     </message>
     <message>
         <source>Could not open the placeholder: %1</source>
@@ -587,20 +683,44 @@
         <translation>Не удалось создать общую папку синхронизации: %1</translation>
     </message>
     <message>
-        <source>The shared sync location is not a directory.</source>
-        <translation>Путь общей синхронизации не является папкой.</translation>
-    </message>
-    <message>
-        <source>Could not open the shared sync folder in Files.</source>
-        <translation>Не удалось открыть общую папку синхронизации в приложении «Файлы».</translation>
-    </message>
-    <message>
         <source>The shared sync folder is missing. Restore it before syncing.</source>
         <translation>Общая папка синхронизации отсутствует. Восстановите её перед синхронизацией.</translation>
     </message>
     <message>
+        <source>Could not save the shared folder recovery state.</source>
+        <translation>Не удалось сохранить состояние восстановления общей папки.</translation>
+    </message>
+    <message>
+        <source>Could not restore the shared sync folders: %1</source>
+        <translation>Не удалось восстановить общие папки синхронизации: %1</translation>
+    </message>
+    <message>
+        <source>Could not finish restoring the shared sync folders.</source>
+        <translation>Не удалось завершить восстановление общих папок синхронизации.</translation>
+    </message>
+    <message>
         <source>Could not inspect the shared sync folder: %1</source>
         <translation>Не удалось проверить общую папку синхронизации: %1</translation>
+    </message>
+    <message>
+        <source>The local files changed during the scan. Try again.</source>
+        <translation>Локальные файлы изменились во время проверки. Попробуйте ещё раз.</translation>
+    </message>
+    <message>
+        <source>Sync stopped because the account signed out.</source>
+        <translation>Синхронизация остановлена после выхода из учётной записи.</translation>
+    </message>
+    <message>
+        <source>The foreground sync response was invalid.</source>
+        <translation>Получен некорректный ответ от работающего приложения.</translation>
+    </message>
+    <message>
+        <source>The foreground sync connection was interrupted.</source>
+        <translation>Связь с работающим приложением прервалась во время синхронизации.</translation>
+    </message>
+    <message>
+        <source>The foreground sync connection timed out.</source>
+        <translation>Истекло время ожидания работающего приложения во время синхронизации.</translation>
     </message>
     <message>
         <source>Nextcloud returned a duplicate folder.</source>
@@ -613,6 +733,42 @@
     <message>
         <source>Could not inspect folder (HTTP %1).</source>
         <translation>Не удалось проверить папку (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>Could not verify the server tree (HTTP %1).</source>
+        <translation>Не удалось проверить дерево папок сервера (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>The server changed during synchronization. Try again.</source>
+        <translation>Данные на сервере изменились во время синхронизации. Повторите попытку.</translation>
+    </message>
+    <message>
+        <source>Could not save the scan checkpoint: %1</source>
+        <translation>Не удалось сохранить промежуточное состояние проверки: %1</translation>
+    </message>
+    <message>
+        <source>Could not save the server sync index: %1</source>
+        <translation>Не удалось сохранить индекс сервера: %1</translation>
+    </message>
+    <message>
+        <source> Could not save partial sync progress: %1</source>
+        <translation> Не удалось сохранить промежуточное состояние синхронизации: %1</translation>
+    </message>
+    <message>
+        <source>The server item is no longer confirmed deleted. Review the changes again.</source>
+        <translation>Удаление объекта на сервере больше не подтверждено. Проверьте изменения заново.</translation>
+    </message>
+    <message>
+        <source>The offline list changed. Review the changes again.</source>
+        <translation>Список автономных файлов изменился. Проверьте изменения заново.</translation>
+    </message>
+    <message>
+        <source>The sync state changed. Review the changes again.</source>
+        <translation>Состояние синхронизации изменилось. Проверьте изменения заново.</translation>
+    </message>
+    <message>
+        <source>Some changes require review.</source>
+        <translation>Некоторые изменения требуют проверки.</translation>
     </message>
     <message>
         <source>The files changed after review. Review the new changes before syncing.</source>
@@ -637,6 +793,10 @@
     <message>
         <source>Reviewed changes were applied. Check again for newer changes.</source>
         <translation>Проверенные изменения применены. Выполните проверку повторно, чтобы найти новые изменения.</translation>
+    </message>
+    <message>
+        <source>Changes were synchronized.</source>
+        <translation>Изменения синхронизированы.</translation>
     </message>
     <message>
         <source>Changes were applied, but sync status could not be saved.</source>
@@ -683,6 +843,58 @@
         <translation>Истекло время, отведённое на фоновую проверку.</translation>
     </message>
     <message>
+        <source>The background sync state could not be saved.</source>
+        <translation>Не удалось сохранить состояние фоновой синхронизации.</translation>
+    </message>
+    <message>
+        <source>Continuing synchronization in the app.</source>
+        <translation>Синхронизация продолжается в приложении.</translation>
+    </message>
+    <message>
+        <source>Could not track the opened file for synchronization.</source>
+        <translation>Не удалось сохранить данные для синхронизации открытого файла.</translation>
+    </message>
+    <message>
+        <source>Could not read the opened file synchronization state.</source>
+        <translation>Не удалось прочитать состояние синхронизации открытого файла.</translation>
+    </message>
+    <message>
+        <source>Could not save the opened file synchronization state.</source>
+        <translation>Не удалось сохранить состояние синхронизации открытого файла.</translation>
+    </message>
+    <message>
+        <source>The opened file synchronization state is invalid.</source>
+        <translation>Данные синхронизации открытого файла повреждены.</translation>
+    </message>
+    <message>
+        <source>Could not inspect an opened file: %1</source>
+        <translation>Не удалось проверить открытый файл: %1</translation>
+    </message>
+    <message>
+        <source>Symbolic links are not supported.</source>
+        <translation>Символические ссылки не поддерживаются.</translation>
+    </message>
+    <message>
+        <source>Could not prepare an opened file for synchronization.</source>
+        <translation>Не удалось подготовить открытый файл к синхронизации.</translation>
+    </message>
+    <message>
+        <source>Could not safely synchronize an opened file (HTTP %1).</source>
+        <translation>Не удалось безопасно синхронизировать открытый файл (HTTP %1).</translation>
+    </message>
+    <message>
+        <source>The opened file was uploaded, but its synchronization state could not be saved.</source>
+        <translation>Открытый файл отправлен, но сохранить состояние его синхронизации не удалось.</translation>
+    </message>
+    <message>
+        <source>The file operation lock could not be checked.</source>
+        <translation>Не удалось проверить блокировку файловой операции.</translation>
+    </message>
+    <message>
+        <source>The background sync reached its time limit.</source>
+        <translation>Истекло время, отведённое на фоновую синхронизацию.</translation>
+    </message>
+    <message>
         <source>The background check status could not be read.</source>
         <translation>Не удалось прочитать состояние фоновой проверки.</translation>
     </message>
@@ -695,8 +907,8 @@
         <translation>Найдено изменений: %1. Проверьте их перед синхронизацией. Время проверки: %2.</translation>
     </message>
     <message>
-        <source>Background check found no changes. Checked: %1.</source>
-        <translation>Фоновая проверка не обнаружила изменений. Время проверки: %1.</translation>
+        <source>Background synchronization completed. Checked: %1.</source>
+        <translation>Фоновая синхронизация завершена. Время проверки: %1.</translation>
     </message>
     <message>
         <source>No verified saved copy is available for this file. Connect to open it.</source>

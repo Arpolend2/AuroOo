@@ -49,6 +49,23 @@ bool parentsExist(const QString &path, const QSet<QString> &directories)
     return true;
 }
 
+bool validRemoteEntries(const QMap<QString, SyncPlanner::Remote> &files,
+                        const QMap<QString, SyncPlanner::Remote> &directories)
+{
+    QSet<QString> paths;
+    for (auto it = directories.cbegin(); it != directories.cend(); ++it)
+        paths.insert(it.key());
+    for (const QString &directory : paths) {
+        if (!safePath(directory) || !parentsExist(directory, paths) || files.contains(directory))
+            return false;
+    }
+    for (auto it = files.cbegin(); it != files.cend(); ++it) {
+        if (!safePath(it.key()) || !parentsExist(it.key(), paths))
+            return false;
+    }
+    return true;
+}
+
 bool validState(const SharedState::State &state)
 {
     for (auto it = state.files.cbegin(); it != state.files.cend(); ++it) {
@@ -61,10 +78,72 @@ bool validState(const SharedState::State &state)
         if (!safePath(path) || !parentsExist(path, state.directories))
             return false;
     }
-    for (auto it = state.directoryEtags.cbegin(); it != state.directoryEtags.cend(); ++it) {
-        if ((!it.key().isEmpty() && !state.directories.contains(it.key()))
-            || !SyncPlanner::hasStrongEtag(it.value()))
+    if (state.remoteIndexValid && !validRemoteEntries(state.remoteFiles, state.remoteDirectories))
+        return false;
+    if (state.remoteScanPending) {
+        if (!SyncPlanner::hasStrongEtag(state.scanRootEtag)
+            || !validRemoteEntries(state.scanFiles, state.scanDirectories)
+            || !state.scanVisitedDirectories.contains(QString()))
             return false;
+        QSet<QString> pending;
+        for (const QString &directory : state.scanPendingDirectories) {
+            if (!safePath(directory) || !state.scanDirectories.contains(directory)
+                || pending.contains(directory) || state.scanVisitedDirectories.contains(directory))
+                return false;
+            pending.insert(directory);
+        }
+        for (const QString &directory : state.scanVisitedDirectories) {
+            if (!directory.isEmpty() && (!safePath(directory)
+                                         || !state.scanDirectories.contains(directory)))
+                return false;
+        }
+        for (auto it = state.scanDirectories.cbegin(); it != state.scanDirectories.cend(); ++it) {
+            if (!pending.contains(it.key()) && !state.scanVisitedDirectories.contains(it.key()))
+                return false;
+            const int slash = it.key().lastIndexOf(QLatin1Char('/'));
+            const QString parent = slash < 0 ? QString() : it.key().left(slash);
+            if (!state.scanVisitedDirectories.contains(parent))
+                return false;
+        }
+    }
+    return true;
+}
+
+QJsonObject remoteEntries(const QMap<QString, SyncPlanner::Remote> &entries)
+{
+    QJsonObject result;
+    for (auto it = entries.cbegin(); it != entries.cend(); ++it) {
+        QJsonObject item;
+        item.insert(QStringLiteral("etag"), QString::fromUtf8(it.value().etag));
+        if (it.value().sizeKnown)
+            item.insert(QStringLiteral("size"), QString::number(it.value().size));
+        result.insert(it.key(), item);
+    }
+    return result;
+}
+
+bool readRemoteEntries(const QJsonValue &value, QMap<QString, SyncPlanner::Remote> *entries)
+{
+    if (!value.isObject())
+        return false;
+    const QJsonObject items = value.toObject();
+    for (auto it = items.constBegin(); it != items.constEnd(); ++it) {
+        if (!it.value().isObject())
+            return false;
+        const QJsonObject item = it.value().toObject();
+        if (!item.value(QStringLiteral("etag")).isString())
+            return false;
+        SyncPlanner::Remote entry(item.value(QStringLiteral("etag")).toString().toUtf8());
+        if (item.contains(QStringLiteral("size"))) {
+            bool ok = false;
+            if (!item.value(QStringLiteral("size")).isString())
+                return false;
+            entry.size = item.value(QStringLiteral("size")).toString().toULongLong(&ok);
+            if (!ok)
+                return false;
+            entry.sizeKnown = true;
+        }
+        entries->insert(it.key(), entry);
     }
     return true;
 }
@@ -165,19 +244,52 @@ LoadResult load(const QString &path, const QString &account, State *state, QStri
         }
         result.directories.insert(directory.toString());
     }
-    if (root.contains(QStringLiteral("directoryEtags"))) {
-        if (!root.value(QStringLiteral("directoryEtags")).isObject()) {
-            *error = QStringLiteral("Invalid directory versions.");
+    if (root.contains(QStringLiteral("remoteIndex"))) {
+        if (!root.value(QStringLiteral("remoteIndex")).isObject()) {
+            *error = QStringLiteral("Invalid remote sync index.");
             return Invalid;
         }
-        const QJsonObject tags = root.value(QStringLiteral("directoryEtags")).toObject();
-        for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
-            if (!it.value().isString()) {
-                *error = QStringLiteral("Invalid directory version.");
+        const QJsonObject index = root.value(QStringLiteral("remoteIndex")).toObject();
+        if (!index.value(QStringLiteral("rootEtag")).isString()
+            || !readRemoteEntries(index.value(QStringLiteral("files")), &result.remoteFiles)
+            || !readRemoteEntries(index.value(QStringLiteral("directories")),
+                                  &result.remoteDirectories)) {
+            *error = QStringLiteral("Invalid remote sync index.");
+            return Invalid;
+        }
+        result.remoteRootEtag = index.value(QStringLiteral("rootEtag")).toString().toUtf8();
+        result.remoteIndexValid = true;
+    }
+    if (root.contains(QStringLiteral("remoteScan"))) {
+        if (!root.value(QStringLiteral("remoteScan")).isObject()) {
+            *error = QStringLiteral("Invalid incomplete sync scan.");
+            return Invalid;
+        }
+        const QJsonObject scan = root.value(QStringLiteral("remoteScan")).toObject();
+        if (!scan.value(QStringLiteral("rootEtag")).isString()
+            || !readRemoteEntries(scan.value(QStringLiteral("files")), &result.scanFiles)
+            || !readRemoteEntries(scan.value(QStringLiteral("directories")), &result.scanDirectories)
+            || !scan.value(QStringLiteral("pending")).isArray()
+            || !scan.value(QStringLiteral("visited")).isArray()) {
+            *error = QStringLiteral("Invalid incomplete sync scan.");
+            return Invalid;
+        }
+        result.scanRootEtag = scan.value(QStringLiteral("rootEtag")).toString().toUtf8();
+        for (const QJsonValue &value : scan.value(QStringLiteral("pending")).toArray()) {
+            if (!value.isString()) {
+                *error = QStringLiteral("Invalid incomplete sync scan.");
                 return Invalid;
             }
-            result.directoryEtags.insert(it.key(), it.value().toString().toUtf8());
+            result.scanPendingDirectories.append(value.toString());
         }
+        for (const QJsonValue &value : scan.value(QStringLiteral("visited")).toArray()) {
+            if (!value.isString() || result.scanVisitedDirectories.contains(value.toString())) {
+                *error = QStringLiteral("Invalid incomplete sync scan.");
+                return Invalid;
+            }
+            result.scanVisitedDirectories.insert(value.toString());
+        }
+        result.remoteScanPending = true;
     }
     if (!validState(result)) {
         *error = QStringLiteral("Unsafe sync state.");
@@ -215,10 +327,30 @@ bool save(const QString &path, const QString &account, const State &state, QStri
     root.insert(QStringLiteral("account"), account);
     root.insert(QStringLiteral("files"), files);
     root.insert(QStringLiteral("directories"), directories);
-    QJsonObject tags;
-    for (auto it = state.directoryEtags.cbegin(); it != state.directoryEtags.cend(); ++it)
-        tags.insert(it.key(), QString::fromUtf8(it.value()));
-    root.insert(QStringLiteral("directoryEtags"), tags);
+    if (state.remoteIndexValid) {
+        QJsonObject index;
+        index.insert(QStringLiteral("rootEtag"), QString::fromUtf8(state.remoteRootEtag));
+        index.insert(QStringLiteral("files"), remoteEntries(state.remoteFiles));
+        index.insert(QStringLiteral("directories"), remoteEntries(state.remoteDirectories));
+        root.insert(QStringLiteral("remoteIndex"), index);
+    }
+    if (state.remoteScanPending) {
+        QJsonObject scan;
+        scan.insert(QStringLiteral("rootEtag"), QString::fromUtf8(state.scanRootEtag));
+        scan.insert(QStringLiteral("files"), remoteEntries(state.scanFiles));
+        scan.insert(QStringLiteral("directories"), remoteEntries(state.scanDirectories));
+        QJsonArray pending;
+        for (const QString &directory : state.scanPendingDirectories)
+            pending.append(directory);
+        scan.insert(QStringLiteral("pending"), pending);
+        QStringList visitedPaths = state.scanVisitedDirectories.values();
+        visitedPaths.sort();
+        QJsonArray visited;
+        for (const QString &directory : visitedPaths)
+            visited.append(directory);
+        scan.insert(QStringLiteral("visited"), visited);
+        root.insert(QStringLiteral("remoteScan"), scan);
+    }
     const QByteArray content = QJsonDocument(root).toJson(QJsonDocument::Compact);
     return writeDurable(path, content, error);
 }

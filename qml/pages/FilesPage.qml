@@ -1,4 +1,5 @@
 import QtQuick 2.0
+import QtGraphicalEffects 1.0
 import Sailfish.Silica 1.0
 import Aurora.Controls 1.0
 
@@ -6,6 +7,7 @@ import Aurora.Controls 1.0
 // Copyright 2023-2024 Open Mobile Platform LLC; see LICENSES/UIComponentGallery-BSD-3-Clause.txt.
 Page {
     id: page
+    objectName: "filesPage"
 
     allowedOrientations: Orientation.All
     backNavigation: splitView.count === 0
@@ -13,7 +15,30 @@ Page {
     property var navigationHistory: [""]
     property int historyIndex: 0
     property bool updatingNavigation: false
-    readonly property bool showAppBarLabels: width >= Theme.dp(560)
+    property var reviewPane: null
+    readonly property bool restoringConnection: !nextcloudClient.onlineReady && nextcloudClient.busy
+    readonly property bool showAppBarLabels: filesAppBar.width >= appBarMeasurements.requiredWidth
+    readonly property string syncIndicatorState: {
+        if (!nextcloudClient.onlineReady && nextcloudClient.busy)
+            return "working"
+        if (!nextcloudClient.onlineReady || !nextcloudClient.serverConnected
+                || !nextcloudClient.persistentFeaturesAvailable
+                || nextcloudClient.offlineSyncFailed
+                || nextcloudClient.sharedSyncError.length
+                || nextcloudClient.errorMessage.length)
+            return "error"
+        if (nextcloudClient.syncing || nextcloudClient.backgroundSyncing
+                || nextcloudClient.sharedScanBusy)
+            return "working"
+        if (nextcloudClient.sharedReviewRequired || nextcloudClient.sharedSyncChanges.length)
+            return "review"
+        if (!nextcloudClient.offlineListSynced)
+            return "pending"
+        return "ready"
+    }
+    readonly property color syncIndicatorColor: syncIndicatorState === "ready" ? "#35c759"
+                                               : syncIndicatorState === "error" ? "#ff453a"
+                                               : "#ffcc00"
     onActivePathChanged: nextcloudClient.setLastActiveDirectory(activePath)
     Component.onCompleted: nextcloudClient.refreshQuota()
 
@@ -42,7 +67,7 @@ Page {
             ++common
         splitView.pop(splitView.get(common), SplitView.Immediate)
         for (var j = common + 1; j < paths.length; ++j)
-            splitView.push(browserPanel, { path: paths[j] }, 4, SplitView.Immediate)
+            splitView.push(browserPanel, { path: paths[j] }, 6, SplitView.Immediate)
         activePath = path
         updatingNavigation = false
     }
@@ -77,38 +102,32 @@ Page {
         return storageUsageLabelText()
     }
 
-    function syncStatusContext() {
-        var lastSyncText = nextcloudClient.sharedLastSync.length > 0
-                ? qsTr("Last synced: %1").arg(
-                      Qt.formatDateTime(new Date(nextcloudClient.sharedLastSync),
-                                        "yyyy-MM-dd hh:mm"))
-                : qsTr("Not synced yet")
-        return qsTr("Sync now") + "\n" + lastSyncText
-    }
-
     Connections {
         target: nextcloudClient
         onListingRefreshRequested: nextcloudClient.refreshQuota()
         onSharedReviewReady: {
-            if (!pageStack.currentPage || pageStack.currentPage.objectName !== "syncReviewPage")
-                pageStack.push(Qt.resolvedUrl("SyncReviewPage.qml"), {
-                    "changes": nextcloudClient.sharedSyncChanges,
-                    "attachedToClient": true
-                })
+            if (!page.reviewPane) {
+                var previous = splitView.get(splitView.count - 1)
+                if (previous && previous.path !== undefined)
+                    previous.SplitView.setColumnSpan(8)
+                page.reviewPane = splitView.push(reviewPanel, { returnPage: previous },
+                                                 4, SplitView.Animated)
+            }
         }
+        onSyncStatusNotificationRequested: syncNotification.show(message)
+        onNoticeNotificationRequested: noticeNotification.show(message)
     }
 
     StatusNotification {
-        objectName: "sessionNoticeNotification"
-        hostPage: page
-        summary: qsTr("Session status")
-        text: nextcloudClient.sessionNotice
-    }
-    StatusNotification {
+        id: syncNotification
         objectName: "syncStatusNotification"
         hostPage: page
         summary: qsTr("Synchronization")
-        text: nextcloudClient.syncStatus
+    }
+    StatusNotification {
+        id: noticeNotification
+        hostPage: page
+        summary: qsTr("Warning")
     }
     StatusNotification {
         objectName: "storageWarningNotification"
@@ -136,28 +155,80 @@ Page {
         }
     }
 
-    Image {
+    Item {
         objectName: "appBarBackgroundPattern"
-        anchors.top: parent.top
-        width: parent.width
-        height: filesAppBar.height
-        fillMode: Image.Tile
-        source: Qt.resolvedUrl("../icons/appbar-pattern.png")
-        opacity: 0.45
+        // AppBar's content is a Row inside the clipped panel; keep the pattern behind that Row.
+        parent: storageAction.parent ? storageAction.parent.parent : null
+        width: parent ? parent.width : 0
+        height: parent ? parent.height : 0
+        z: -1
+        clip: true
+
+        Image {
+            objectName: "cloudTile"
+            source: Qt.resolvedUrl("../icons/appbar-pattern.png")
+            fillMode: Image.Tile
+            transformOrigin: Item.TopLeft
+            scale: implicitHeight > 0 ? 2 * parent.height / implicitHeight : 1
+            y: -parent.height / 2
+            width: scale > 0 ? parent.width / scale : 0
+            height: implicitHeight
+        }
+    }
+
+    Item {
+        id: appBarMeasurements
+        visible: false
+        readonly property real requiredWidth:
+            Math.max(Theme.dp(160), storageMeasure.implicitWidth + Theme.dp(18)
+                     + 3 * Theme.paddingSmall)
+            + Theme.dp(72) + uploadMeasure.implicitWidth + Theme.horizontalPageMargin / 2
+            + Theme.dp(72) + connectionMeasure.implicitWidth + Theme.horizontalPageMargin / 2
+            + Theme.dp(72) + profileMeasure.implicitWidth + Theme.horizontalPageMargin / 2
+            + 2 * Theme.horizontalPageMargin
+        Label {
+            id: storageMeasure
+            font.pixelSize: Theme.fontSizeExtraSmall
+            text: page.storageUsageLabelText()
+        }
+        Label {
+            id: uploadMeasure
+            font.pixelSize: Theme.fontSizeSmall
+            text: qsTr("Upload")
+        }
+        Label {
+            id: connectionMeasure
+            font.pixelSize: Theme.fontSizeSmall
+            text: nextcloudClient.onlineReady || page.restoringConnection
+                  ? qsTr("Sync now") : qsTr("Retry")
+        }
+        Label {
+            id: profileMeasure
+            font.pixelSize: Theme.fontSizeSmall
+            text: profileAction.displayName
+        }
     }
 
     AppBar {
         id: filesAppBar
         objectName: "filesAppBar"
         anchors.top: parent.top
-        width: parent.width
+        z: 1
+        width: !page.reviewPane ? page.width
+               : splitView.multiPanel ? Math.max(0, page.width - page.reviewPane.width) : 0
+        visible: width > 0
 
         AppBarButton {
             id: storageAction
             objectName: "storageAction"
-            preferredWidth: page.showAppBarLabels ? Theme.dp(160) : Theme.dp(80)
-            context: page.storageUsageContextText()
-            Accessible.name: context
+            preferredWidth: page.showAppBarLabels
+                            ? Math.max(Theme.dp(160), storageUsageLabel.implicitWidth
+                                       + storageDiskIcon.width + Theme.paddingSmall
+                                       + 2 * Theme.paddingSmall)
+                            : Math.max(Theme.dp(80), storageUsageLabel.implicitWidth
+                                       + storageDiskIcon.width + 3 * Theme.paddingSmall)
+            context: page.showAppBarLabels ? "" : page.storageUsageContextText()
+            Accessible.name: page.storageUsageContextText()
 
             readonly property var quota: nextcloudClient.storageQuota
             readonly property bool hasLimit: quota.used !== undefined
@@ -172,7 +243,7 @@ Page {
 
             Column {
                 anchors.centerIn: parent
-                width: page.showAppBarLabels ? parent.width - 2 * Theme.paddingSmall : Theme.dp(64)
+                width: Math.max(0, parent.width - 2 * Theme.paddingSmall)
                 spacing: Theme.paddingSmall
 
                 Row {
@@ -181,6 +252,7 @@ Page {
                     spacing: Theme.paddingSmall
 
                     Item {
+                        id: storageDiskIcon
                         objectName: "storageDiskIcon"
                         width: Theme.dp(18)
                         height: Theme.dp(14)
@@ -251,18 +323,33 @@ Page {
         }
 
         AppBarButton {
+            id: reconnectAction
             objectName: "reconnectAction"
-            context: nextcloudClient.busy ? qsTr("Connecting…") : qsTr("Retry connection")
-            text: page.showAppBarLabels
-                  ? (nextcloudClient.busy ? qsTr("Connecting…") : qsTr("Retry")) : ""
+            context: page.showAppBarLabels ? "" : qsTr("Retry connection")
+            Accessible.name: qsTr("Retry connection")
+            text: page.showAppBarLabels ? qsTr("Retry") : ""
             icon.source: "image://theme/icon-m-refresh"
-            visible: !nextcloudClient.onlineReady
+            visible: !nextcloudClient.onlineReady && !page.restoringConnection
             enabled: !nextcloudClient.busy
             onClicked: nextcloudClient.retryConnection()
+
+            Rectangle {
+                objectName: "reconnectStatusIndicator"
+                parent: reconnectAction.icon
+                anchors.right: parent.right
+                anchors.top: parent.top
+                width: Theme.dp(12)
+                height: width
+                radius: width / 2
+                color: page.syncIndicatorColor
+                border.width: 0
+            }
         }
         AppBarButton {
+            id: uploadAction
             objectName: "uploadAction"
-            context: qsTr("Upload")
+            context: page.showAppBarLabels ? "" : qsTr("Upload")
+            Accessible.name: qsTr("Upload")
             text: page.showAppBarLabels ? qsTr("Upload") : ""
             icon.source: "image://theme/icon-m-upload"
             enabled: nextcloudClient.onlineReady && !nextcloudClient.fileOperationInProgress
@@ -270,32 +357,108 @@ Page {
                                       { "uploadDestination": page.activePath })
         }
         AppBarButton {
+            id: syncNowAction
             objectName: "syncNowAction"
-            context: page.syncStatusContext()
+            context: page.showAppBarLabels ? "" : qsTr("Sync now")
+            Accessible.name: qsTr("Sync now")
             text: page.showAppBarLabels ? qsTr("Sync now") : ""
             icon.source: "image://theme/icon-m-refresh"
-            visible: nextcloudClient.onlineReady
-            enabled: nextcloudClient.persistentFeaturesAvailable
+            visible: nextcloudClient.onlineReady || page.restoringConnection
+            enabled: nextcloudClient.onlineReady && nextcloudClient.persistentFeaturesAvailable
                      && !nextcloudClient.syncing
                      && !nextcloudClient.backgroundSyncing
                      && !nextcloudClient.fileOperationInProgress
                      && !nextcloudClient.sharedScanBusy
             onClicked: nextcloudClient.previewSharedSync()
+
+            Rectangle {
+                objectName: "syncStatusIndicator"
+                parent: syncNowAction.icon
+                anchors.right: parent.right
+                anchors.top: parent.top
+                width: Theme.dp(12)
+                height: width
+                radius: width / 2
+                color: page.syncIndicatorColor
+                border.width: 0
+            }
         }
         AppBarButton {
-            objectName: "moreAction"
-            context: qsTr("More")
-            text: page.showAppBarLabels ? qsTr("More") : ""
-            Accessible.name: context
-            icon.source: "image://theme/icon-m-menu"
-            onClicked: morePopup.open()
+            id: profileAction
+            objectName: "profileAction"
+            readonly property string displayName: nextcloudClient.profileDisplayName || qsTr("Account")
+            preferredWidth: page.showAppBarLabels
+                            ? Math.max(Theme.dp(72),
+                                       Math.min(Theme.dp(72) + profileLabel.implicitWidth
+                                                + Theme.horizontalPageMargin / 2,
+                                                parent ? parent.width - storageAction.width
+                                                         - uploadAction.width
+                                                         - (syncNowAction.visible ? syncNowAction.width
+                                                                                  : reconnectAction.width)
+                                                       : Theme.dp(72)))
+                            : Theme.dp(72)
+            context: page.showAppBarLabels ? "" : displayName
+            Accessible.name: displayName
+            onClicked: profilePopup.open()
+
+            Row {
+                anchors.fill: parent
+
+                Item {
+                    width: Theme.dp(72)
+                    height: parent.height
+
+                    Icon {
+                        anchors.centerIn: parent
+                        source: "image://theme/icon-m-contact"
+                        visible: avatarImage.status !== Image.Ready
+                    }
+
+                    Image {
+                        id: avatarImage
+                        objectName: "profileAvatar"
+                        anchors.centerIn: parent
+                        width: Theme.iconSizeSmallPlus
+                        height: width
+                        source: nextcloudClient.profileAvatarUrl
+                        sourceSize: Qt.size(width, height)
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        cache: false
+                        visible: false
+                    }
+
+                    OpacityMask {
+                        anchors.fill: avatarImage
+                        visible: avatarImage.status === Image.Ready
+                        source: avatarImage
+                        maskSource: Rectangle {
+                            width: avatarImage.width
+                            height: avatarImage.height
+                            radius: width / 2
+                            visible: false
+                        }
+                    }
+                }
+
+                Label {
+                    id: profileLabel
+                    objectName: "profileLabel"
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: page.showAppBarLabels
+                    width: Math.max(0, parent.width - Theme.dp(72) - Theme.horizontalPageMargin / 2)
+                    text: profileAction.displayName
+                    font.pixelSize: Theme.fontSizeSmall
+                    elide: Text.ElideRight
+                }
+            }
 
             PopupMenu {
-                id: morePopup
-                objectName: "morePopup"
+                id: profilePopup
+                objectName: "profilePopup"
                 preferredWidth: Math.min(page.width - 2 * Theme.horizontalPageMargin, Theme.dp(420))
                 headerBackground: PopupMenuHeader.SolidBackground
-                headerText: qsTr("More")
+                headerText: profileAction.displayName
 
                 PopupMenuItem {
                     objectName: "signOutAction"
@@ -314,12 +477,7 @@ Page {
     SplitView {
         id: splitView
         objectName: "fileBrowserSplitView"
-        anchors {
-            top: filesAppBar.bottom
-            left: parent.left
-            right: parent.right
-            bottom: parent.bottom
-        }
+        anchors.fill: parent
 
         readonly property bool multiPanel:
             (page.orientation & Orientation.LandscapeMask) !== 0
@@ -331,7 +489,9 @@ Page {
 
         onCountChanged: {
             updateDisplayMode()
-            if (count > 0 && !page.updatingNavigation) {
+            if (count > 0 && get(count - 1).path !== undefined)
+                get(count - 1).SplitView.setColumnSpan(6)
+            if (count > 0 && !page.updatingNavigation && get(count - 1).path !== undefined) {
                 page.activePath = get(count - 1).path
                 page.recordVisit(page.activePath)
             }
@@ -339,7 +499,41 @@ Page {
         onMultiPanelChanged: updateDisplayMode()
         Component.onCompleted: {
             updateDisplayMode()
-            push(browserPanel, { path: "" }, 4, SplitView.Immediate)
+            push(browserPanel, { path: "" }, 6, SplitView.Immediate)
+        }
+
+        Component {
+            id: reviewPanel
+            PageStack {
+                id: reviewStack
+                objectName: "syncReviewPane"
+                property var returnPage
+                clip: true
+                forwardNavigation: false
+                Component.onCompleted: push(reviewDialog, {}, PageStackAction.Immediate)
+                Component.onDestruction: {
+                    if (returnPage && returnPage.path !== undefined
+                            && (!page.reviewPane || page.reviewPane === reviewStack
+                                || page.reviewPane.returnPage !== returnPage))
+                        returnPage.SplitView.setColumnSpan(6)
+                    if (page.reviewPane === reviewStack) {
+                        page.reviewPane = null
+                        nextcloudClient.cancelSharedReview()
+                    }
+                }
+                Component {
+                    id: reviewDialog
+                    SyncReviewPage {
+                        readonly property var pageStack: reviewStack
+                        attachedToClient: true
+                        changes: nextcloudClient.sharedSyncChanges
+                        onCloseRequested: {
+                            page.reviewPane = null
+                            splitView.pop(reviewStack.returnPage, SplitView.Animated)
+                        }
+                    }
+                }
+            }
         }
 
         Component {
@@ -347,11 +541,13 @@ Page {
 
             FileBrowserPanel {
                 id: browserFolderPanel
+                topInset: filesAppBar.height
                 openChildPath: {
                     if (!splitView.multiPanel)
                         return ""
                     for (var i = 0; i + 1 < splitView.count; ++i) {
-                        if (splitView.get(i) === browserFolderPanel)
+                        if (splitView.get(i) === browserFolderPanel
+                                && splitView.get(i + 1).path !== undefined)
                             return splitView.get(i + 1).path
                     }
                     return ""
@@ -377,7 +573,7 @@ Page {
                         splitView.pop(parentPanel, SplitView.Immediate)
                     splitView.push(browserPanel,
                                    { path: folderPath },
-                                   4,
+                                   6,
                                    SplitView.Animated)
                     page.activePath = folderPath
                     page.updatingNavigation = false

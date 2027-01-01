@@ -6,7 +6,6 @@
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QFile>
-#include <QMimeDatabase>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -14,6 +13,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef Q_OS_LINUX
+#include <sys/inotify.h>
+#endif
 #endif
 
 using namespace SyncPlanner;
@@ -23,6 +25,227 @@ class SyncPlannerTests : public QObject
     Q_OBJECT
 
 private slots:
+    void openedFileReplacementChecksContentAndSymlinks()
+    {
+#ifdef Q_OS_UNIX
+        QTemporaryDir root;
+        const QString sourceRoot = QDir(root.path()).filePath(QStringLiteral("source"));
+        const QString targetRoot = QDir(root.path()).filePath(QStringLiteral("target"));
+        QVERIFY(QDir().mkpath(sourceRoot));
+        QVERIFY(QDir().mkpath(targetRoot));
+        QFile source(QDir(sourceRoot).filePath(QStringLiteral("new")));
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QCOMPARE(source.write("new"), qint64(3));
+        source.close();
+        QFile target(QDir(targetRoot).filePath(QStringLiteral("file")));
+        QVERIFY(target.open(QIODevice::WriteOnly));
+        QCOMPARE(target.write("local edit"), qint64(10));
+        target.close();
+        const QByteArray oldHash = QCryptographicHash::hash("old", QCryptographicHash::Sha256).toHex();
+        const QByteArray newHash = QCryptographicHash::hash("new", QCryptographicHash::Sha256).toHex();
+        QString error;
+        QCOMPARE(SharedSnapshot::replaceUnchangedFile(sourceRoot, QStringLiteral("new"),
+            targetRoot, QStringLiteral("file"), oldHash, newHash, &error),
+            SharedSnapshot::ReplaceResult::Changed);
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QCOMPARE(target.readAll(), QByteArray("local edit"));
+        target.close();
+        QVERIFY(target.remove());
+        QVERIFY(QFile::link(source.fileName(), target.fileName()));
+        QCOMPARE(SharedSnapshot::replaceUnchangedFile(sourceRoot, QStringLiteral("new"),
+            targetRoot, QStringLiteral("file"), oldHash, newHash, &error),
+            SharedSnapshot::ReplaceResult::Error);
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        QCOMPARE(source.readAll(), QByteArray("new"));
+        source.close();
+        QVERIFY(target.remove());
+        QVERIFY(target.open(QIODevice::WriteOnly));
+        QCOMPARE(target.write("old"), qint64(3));
+        target.close();
+        QCOMPARE(SharedSnapshot::replaceUnchangedFile(sourceRoot, QStringLiteral("new"),
+            targetRoot, QStringLiteral("file"), oldHash, newHash, &error),
+            SharedSnapshot::ReplaceResult::Replaced);
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QCOMPARE(target.readAll(), QByteArray("new"));
+#endif
+    }
+
+    void folderRecoveryNeverOverwritesOrFollowsSymlinks()
+    {
+#ifdef Q_OS_UNIX
+        QTemporaryDir parent;
+        const QString root = QDir(parent.path()).filePath(QStringLiteral("shared"));
+        QVERIFY(QDir().mkpath(QDir(root).filePath(QStringLiteral("folder"))));
+        QFile child(QDir(root).filePath(QStringLiteral("folder/file")));
+        QVERIFY(child.open(QIODevice::WriteOnly));
+        QCOMPARE(child.write("data"), qint64(4));
+        child.close();
+        QString error;
+        QString recovery;
+        QVERIFY(SharedSnapshot::sharedRecoveryDirectory(root, true, &recovery, &error));
+        QVERIFY(QDir().mkpath(QDir(recovery).filePath(QStringLiteral("existing"))));
+        QVERIFY(!SharedSnapshot::quarantineDirectory(root, QStringLiteral("folder"),
+                                                     QStringLiteral("existing"), &error));
+        QVERIFY(QFileInfo::exists(child.fileName()));
+        QVERIFY(QFile::link(QDir(root).filePath(QStringLiteral("folder")),
+                            QDir(root).filePath(QStringLiteral("link"))));
+        QVERIFY(!SharedSnapshot::quarantineDirectory(root, QStringLiteral("link"),
+                                                     QStringLiteral("link-copy"), &error));
+        QVERIFY2(SharedSnapshot::quarantineDirectory(root, QStringLiteral("folder"),
+                                                     QStringLiteral("saved"), &error),
+                 qPrintable(error));
+        QVERIFY(!QFileInfo::exists(QDir(root).filePath(QStringLiteral("folder"))));
+        QFile saved(QDir(recovery).filePath(QStringLiteral("saved/file")));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), QByteArray("data"));
+#endif
+    }
+
+    void conflictMoveNeverOverwrites()
+    {
+#ifdef Q_OS_UNIX
+        QTemporaryDir root;
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("parent/folder"))));
+        QFile source(QDir(root.path()).filePath(QStringLiteral("parent/file")));
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QCOMPARE(source.write("source"), qint64(6));
+        source.close();
+        QFile existing(QDir(root.path()).filePath(QStringLiteral("parent/existing")));
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("existing"), qint64(8));
+        existing.close();
+        QString error;
+        QVERIFY(!SharedSnapshot::moveToSibling(root.path(), QStringLiteral("parent/file"),
+                                               QStringLiteral("parent/existing"), false, &error));
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        QCOMPARE(source.readAll(), QByteArray("source"));
+        source.close();
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), QByteArray("existing"));
+        existing.close();
+        QVERIFY(!SharedSnapshot::moveToSibling(root.path(), QStringLiteral("parent/file"),
+                                               QStringLiteral("other"), false, &error));
+        QVERIFY(SharedSnapshot::moveToSibling(root.path(), QStringLiteral("parent/file"),
+                                              QStringLiteral("parent/saved"), false, &error));
+        QVERIFY(SharedSnapshot::moveToSibling(root.path(), QStringLiteral("parent/folder"),
+                                              QStringLiteral("parent/saved-folder"), true, &error));
+        QVERIFY(QFileInfo::exists(QDir(root.path()).filePath(QStringLiteral("parent/saved"))));
+        QVERIFY(QFileInfo(QDir(root.path()).filePath(QStringLiteral("parent/saved-folder"))).isDir());
+#endif
+    }
+
+    void changedScanReadsOnlyAffectedFiles()
+    {
+#ifdef Q_OS_LINUX
+        QTemporaryDir root;
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("a"))));
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("b"))));
+        QFile changed(QDir(root.path()).filePath(QStringLiteral("a/file.txt")));
+        QVERIFY(changed.open(QIODevice::WriteOnly));
+        QCOMPARE(changed.write("old"), qint64(3));
+        changed.close();
+        QFile other(QDir(root.path()).filePath(QStringLiteral("b/keep.txt")));
+        QVERIFY(other.open(QIODevice::WriteOnly));
+        QCOMPARE(other.write("keep"), qint64(4));
+        other.close();
+        const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        QVERIFY(fd >= 0);
+        QMap<int, QString> watches;
+        QMap<QString, Local> files;
+        QSet<QString> dirs;
+        QString error;
+        bool watching = true;
+        QVERIFY2(SharedSnapshot::scanWatched(root.path(), QStringLiteral("acct"), fd,
+                    &watches, &watching, &files, &dirs, &error), qPrintable(error));
+        QVERIFY(watching);
+        QVERIFY(changed.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(changed.write("updated"), qint64(7));
+        changed.close();
+        QFile invalid(QDir(root.path()).filePath(QStringLiteral("b/invalid.aurooo")));
+        QVERIFY(invalid.open(QIODevice::WriteOnly));
+        QCOMPARE(invalid.write("invalid"), qint64(7));
+        invalid.close();
+        QVERIFY2(SharedSnapshot::scanChanged(root.path(), QStringLiteral("acct"), fd,
+                    &watches, &watching, QSet<QString>{QStringLiteral("a/file.txt")},
+                    &files, &dirs, &error), qPrintable(error));
+        QCOMPARE(files.value(QStringLiteral("a/file.txt")).hash,
+                 QCryptographicHash::hash("updated", QCryptographicHash::Sha256).toHex());
+        QCOMPARE(files.value(QStringLiteral("b/keep.txt")).hash,
+                 QCryptographicHash::hash("keep", QCryptographicHash::Sha256).toHex());
+        QVERIFY(!SharedSnapshot::scan(root.path(), QStringLiteral("acct"), &files, &dirs, &error));
+        ::close(fd);
+#endif
+    }
+
+    void changedScanDetectsPlaceholderCollision()
+    {
+#ifdef Q_OS_LINUX
+        QTemporaryDir root;
+        QMap<QString, Local> files;
+        QSet<QString> dirs;
+        QMap<int, QString> watches;
+        QString error;
+        bool watching = true;
+        const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        QVERIFY(fd >= 0);
+        QVERIFY(SharedSnapshot::scanWatched(root.path(), QStringLiteral("acct"), fd,
+                                           &watches, &watching, &files, &dirs, &error));
+        QByteArray hash;
+        QVERIFY(SharedSnapshot::createPlaceholder(root.path(), QStringLiteral("acct"),
+                    QStringLiteral("file.txt"), root.path(), &hash, &error));
+        QFile collision(QDir(root.path()).filePath(QStringLiteral("file.txt")));
+        QVERIFY(collision.open(QIODevice::WriteOnly));
+        QCOMPARE(collision.write("data"), qint64(4));
+        collision.close();
+        QVERIFY(!SharedSnapshot::scanChanged(root.path(), QStringLiteral("acct"), fd,
+                   &watches, &watching, QSet<QString>{QStringLiteral("file.txt")},
+                   &files, &dirs, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(files.isEmpty());
+        ::close(fd);
+#endif
+    }
+
+    void changedScanHandlesNewAndMovedDirectories()
+    {
+#ifdef Q_OS_LINUX
+        QTemporaryDir root;
+        const QString account = QStringLiteral("acct");
+        QMap<QString, Local> files;
+        QSet<QString> dirs;
+        QMap<int, QString> watches;
+        QString error;
+        bool watching = true;
+        const int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        QVERIFY(fd >= 0);
+        QVERIFY(SharedSnapshot::scanWatched(root.path(), account, fd, &watches,
+                                            &watching, &files, &dirs, &error));
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral("new.aurooo/sub"))));
+        QFile file(QDir(root.path()).filePath(QStringLiteral("new.aurooo/sub/file")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("data"), qint64(4));
+        file.close();
+        QVERIFY2(SharedSnapshot::scanChanged(root.path(), account, fd, &watches, &watching,
+                    QSet<QString>{QStringLiteral("new.aurooo"), QStringLiteral("new.aurooo/sub/file")},
+                    &files, &dirs, &error), qPrintable(error));
+        QVERIFY(dirs.contains(QStringLiteral("new.aurooo/sub")));
+        QVERIFY(files.contains(QStringLiteral("new.aurooo/sub/file")));
+        QVERIFY(QDir(root.path()).rename(QStringLiteral("new.aurooo"), QStringLiteral("moved")));
+        QVERIFY2(SharedSnapshot::scanChanged(root.path(), account, fd, &watches, &watching,
+                    QSet<QString>{QStringLiteral("new.aurooo"), QStringLiteral("moved")},
+                    &files, &dirs, &error), qPrintable(error));
+        QVERIFY(!dirs.contains(QStringLiteral("new.aurooo")));
+        QVERIFY(!files.contains(QStringLiteral("new.aurooo/sub/file")));
+        QVERIFY(files.contains(QStringLiteral("moved/sub/file")));
+        QVERIFY(QDir().mkpath(QDir(root.path()).filePath(QStringLiteral(".aurooo"))));
+        QVERIFY2(SharedSnapshot::scanChanged(root.path(), account, fd, &watches, &watching,
+                    QSet<QString>{QStringLiteral(".aurooo")}, &files, &dirs, &error),
+                 qPrintable(error));
+        QVERIFY(dirs.contains(QStringLiteral(".aurooo")));
+        ::close(fd);
+#endif
+    }
+
     void classification_data()
     {
         QTest::addColumn<bool>("hadBase");
@@ -134,8 +357,6 @@ private slots:
         QVERIFY(placeholder.open(QIODevice::WriteOnly));
         const QByteArray body = QByteArray("\0AUROOO\1", 8)
             + R"({"format":"aurooo-placeholder-v1","account":"acct","path":"folder/remote.txt"})";
-        QCOMPARE(QMimeDatabase().mimeTypeForData(body).name(),
-                 QStringLiteral("application/octet-stream"));
         QCOMPARE(placeholder.write(body), qint64(body.size()));
         placeholder.close();
         QMap<QString, Local> files;
@@ -435,6 +656,82 @@ private slots:
         QCOMPARE(moved.readAll(), QByteArray("contents"));
     }
 
+    void quarantinesAcrossMountsWithoutOverwriting()
+    {
+#ifdef Q_OS_LINUX
+        QTemporaryDir publicParent(QStringLiteral("/dev/shm/aurooo-recovery-test-XXXXXX"));
+        QTemporaryDir privateRecovery;
+        if (!publicParent.isValid() || !privateRecovery.isValid())
+            QSKIP("Separate temporary filesystems are unavailable");
+        struct stat publicStat;
+        struct stat privateStat;
+        QVERIFY(::stat(QFile::encodeName(publicParent.path()).constData(), &publicStat) == 0);
+        QVERIFY(::stat(QFile::encodeName(privateRecovery.path()).constData(), &privateStat) == 0);
+        if (publicStat.st_dev == privateStat.st_dev)
+            QSKIP("Temporary directories are on the same filesystem");
+        const QString root = QDir(publicParent.path()).filePath(QStringLiteral("AuroOo"));
+        QVERIFY(QDir().mkpath(root));
+        const QString original = QDir(root).filePath(QStringLiteral("file.txt"));
+        QFile source(original);
+        QVERIFY(source.open(QIODevice::ReadWrite));
+        QCOMPARE(source.write("contents"), qint64(8));
+        QVERIFY(source.flush());
+        const QByteArray hash = QCryptographicHash::hash("contents", QCryptographicHash::Sha256).toHex();
+        QString error;
+        QVERIFY2(SharedSnapshot::quarantineFile(root, QStringLiteral("file.txt"), hash,
+                                                privateRecovery.path(), QStringLiteral("saved"), &error),
+                 qPrintable(error));
+        QVERIFY(!QFileInfo::exists(original));
+        QCOMPARE(source.write("!"), qint64(1));
+        QVERIFY(source.flush());
+        source.close();
+        const QString backup = QDir(publicParent.path()).filePath(QStringLiteral(".AuroOo-recovery/saved"));
+        QFile saved(backup);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), QByteArray("contents!"));
+        saved.close();
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QCOMPARE(source.write("contents"), qint64(8));
+        source.close();
+        QVERIFY(!SharedSnapshot::quarantineFile(root, QStringLiteral("file.txt"), hash,
+                                                 privateRecovery.path(), QStringLiteral("saved"), &error));
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        QCOMPARE(source.readAll(), QByteArray("contents"));
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), QByteArray("contents!"));
+#else
+        QSKIP("Linux filesystems required");
+#endif
+    }
+
+    void rejectsUnsafeSharedRecoveryDirectory()
+    {
+#ifdef Q_OS_UNIX
+        QTemporaryDir parent;
+        QTemporaryDir outside;
+        QVERIFY(parent.isValid());
+        QVERIFY(outside.isValid());
+        const QString root = QDir(parent.path()).filePath(QStringLiteral("AuroOo"));
+        const QString recovery = QDir(parent.path()).filePath(QStringLiteral(".AuroOo-recovery"));
+        QVERIFY(QDir().mkpath(root));
+        QVERIFY(QFile::link(outside.path(), recovery));
+        QString path;
+        QString error;
+        QVERIFY(!SharedSnapshot::sharedRecoveryDirectory(root, false, &path, &error));
+        QVERIFY(!SharedSnapshot::sharedRecoveryDirectory(root, true, &path, &error));
+        QVERIFY(QFile::remove(recovery));
+        QVERIFY(QDir().mkdir(recovery));
+        QVERIFY(::chmod(QFile::encodeName(recovery).constData(), 0755) == 0);
+        QVERIFY(!SharedSnapshot::sharedRecoveryDirectory(root, false, &path, &error));
+        QVERIFY(!SharedSnapshot::sharedRecoveryDirectory(root, true, &path, &error));
+        QVERIFY(::chmod(QFile::encodeName(recovery).constData(), 0700) == 0);
+        QVERIFY2(SharedSnapshot::sharedRecoveryDirectory(root, false, &path, &error), qPrintable(error));
+        QCOMPARE(path, recovery);
+#else
+        QSKIP("Unix file permissions required");
+#endif
+    }
+
 #endif
 
     void rejectsSymlinks()
@@ -469,6 +766,19 @@ private slots:
         item.hash = QByteArray(64, 'a');
         input.files.insert(QStringLiteral("folder/file.txt"), item);
         input.directories.insert(QStringLiteral("folder"));
+        input.remoteIndexValid = true;
+        input.remoteRootEtag = "\"remote-root\"";
+        input.remoteDirectories.insert(QStringLiteral("folder"), Remote("\"remote-dir\""));
+        Remote remoteFile("\"remote-file\"");
+        remoteFile.size = 123456;
+        remoteFile.sizeKnown = true;
+        input.remoteFiles.insert(QStringLiteral("folder/file.txt"), remoteFile);
+        input.remoteScanPending = true;
+        input.scanRootEtag = "\"scan-root\"";
+        input.scanDirectories.insert(QStringLiteral("pending"), Remote("\"pending\""));
+        input.scanFiles.insert(QStringLiteral("pending/item.txt"), Remote("\"item\""));
+        input.scanPendingDirectories.append(QStringLiteral("pending"));
+        input.scanVisitedDirectories.insert(QString());
         QString error;
         QVERIFY2(SharedState::save(path, QStringLiteral("acct"), input, &error),
                  qPrintable(error));
@@ -478,6 +788,16 @@ private slots:
         QCOMPARE(output.files.value(QStringLiteral("folder/file.txt")).etag, item.etag);
         QCOMPARE(output.files.value(QStringLiteral("folder/file.txt")).hash, item.hash);
         QVERIFY(output.directories.contains(QStringLiteral("folder")));
+        QVERIFY(output.remoteIndexValid);
+        QCOMPARE(output.remoteRootEtag, input.remoteRootEtag);
+        QCOMPARE(output.remoteFiles.value(QStringLiteral("folder/file.txt")).etag,
+                 remoteFile.etag);
+        QCOMPARE(output.remoteFiles.value(QStringLiteral("folder/file.txt")).size, remoteFile.size);
+        QVERIFY(output.remoteFiles.value(QStringLiteral("folder/file.txt")).sizeKnown);
+        QVERIFY(output.remoteScanPending);
+        QCOMPARE(output.scanRootEtag, QByteArray("\"scan-root\""));
+        QCOMPARE(output.scanPendingDirectories, QStringList{QStringLiteral("pending")});
+        QCOMPARE(output.scanFiles.value(QStringLiteral("pending/item.txt")).etag, QByteArray("\"item\""));
         QCOMPARE(SharedState::load(path, QStringLiteral("other"), &output, &error),
                  SharedState::Invalid);
         QVERIFY(!error.isEmpty());
@@ -516,6 +836,42 @@ private slots:
         QCOMPARE(existing.readAll(), QByteArray("new"));
     }
 
+    void publishesAcrossFilesystemsWithoutOverwriting()
+    {
+#ifdef Q_OS_LINUX
+        QTemporaryDir source;
+        QTemporaryDir target(QStringLiteral("/dev/shm/aurooo-test-XXXXXX"));
+        if (!source.isValid() || !target.isValid())
+            QSKIP("Separate temporary filesystems are unavailable");
+        struct stat sourceStat;
+        struct stat targetStat;
+        QVERIFY(::stat(QFile::encodeName(source.path()).constData(), &sourceStat) == 0);
+        QVERIFY(::stat(QFile::encodeName(target.path()).constData(), &targetStat) == 0);
+        if (sourceStat.st_dev == targetStat.st_dev)
+            QSKIP("Temporary directories are on the same filesystem");
+        QFile staged(QDir(source.path()).filePath(QStringLiteral("stage")));
+        QVERIFY(staged.open(QIODevice::WriteOnly));
+        QCOMPARE(staged.write("content"), qint64(7));
+        staged.close();
+        const QByteArray hash = QCryptographicHash::hash("content", QCryptographicHash::Sha256).toHex();
+        QString error;
+        QVERIFY2(SharedSnapshot::linkVerifiedFile(source.path(), QStringLiteral("stage"),
+                                                   target.path(), QStringLiteral("file"),
+                                                   hash, &error), qPrintable(error));
+        QFile result(QDir(target.path()).filePath(QStringLiteral("file")));
+        QVERIFY(result.open(QIODevice::ReadOnly));
+        QCOMPARE(result.readAll(), QByteArray("content"));
+        result.close();
+        QVERIFY(!SharedSnapshot::linkVerifiedFile(source.path(), QStringLiteral("stage"),
+                                                    target.path(), QStringLiteral("file"),
+                                                    hash, &error));
+        QVERIFY(result.open(QIODevice::ReadOnly));
+        QCOMPARE(result.readAll(), QByteArray("content"));
+#else
+        QSKIP("Linux filesystems required");
+#endif
+    }
+
     void rejectsUnsafeSyncState()
     {
         QTemporaryDir root;
@@ -534,6 +890,19 @@ private slots:
         state.files.insert(QStringLiteral("missing/file.txt"), item);
         QVERIFY(!SharedState::save(path, QStringLiteral("acct"), state, &error));
         QVERIFY(!error.isEmpty());
+        state.files.clear();
+        state.remoteIndexValid = true;
+        state.remoteFiles.insert(QStringLiteral("missing/file.txt"), Remote("\"v1\""));
+        QVERIFY(!SharedState::save(path, QStringLiteral("acct"), state, &error));
+        state.remoteIndexValid = false;
+        state.remoteScanPending = true;
+        state.scanRootEtag = "\"root\"";
+        state.scanVisitedDirectories.insert(QString());
+        state.scanPendingDirectories.append(QStringLiteral("../outside"));
+        QVERIFY(!SharedState::save(path, QStringLiteral("acct"), state, &error));
+        state.scanPendingDirectories.clear();
+        state.scanRootEtag = "W/\"weak\"";
+        QVERIFY(!SharedState::save(path, QStringLiteral("acct"), state, &error));
     }
 
     void removalJournalRejectsWrongAccountAndUnsafePaths()

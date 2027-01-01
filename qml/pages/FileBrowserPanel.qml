@@ -1,5 +1,6 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
+import Aurora.Controls 1.0
 
 Item {
     id: panel
@@ -7,14 +8,21 @@ Item {
 
     property string path: ""
     property string openChildPath: ""
+    property real topInset: 0
+    property bool refreshing: false
+    property int refreshSequence: 0
     signal folderActivated(string folderPath, string parentPath)
     signal panelActivated(string folderPath)
 
     Component.onCompleted: nextcloudClient.loadDirectory(path)
-    onPathChanged: nextcloudClient.loadDirectory(path)
+    onPathChanged: {
+        cancelRefresh()
+        nextcloudClient.loadDirectory(path)
+    }
 
     Column {
         anchors.fill: parent
+        anchors.topMargin: panel.topInset
 
         SilicaListView {
             id: fileList
@@ -22,6 +30,14 @@ Item {
             width: parent.width
             height: parent.height
             clip: true
+            PullToRefresh.refreshHandler: function() {
+                if (panel.refreshing)
+                    return
+                panel.panelActivated(panel.path)
+                panel.refreshing = true
+                panel.refreshSequence++
+                nextcloudClient.refreshDirectory(panel.path, panel, panel.refreshSequence)
+            }
             onMovementStarted: panel.panelActivated(panel.path)
             model: nextcloudClient.filesForPath(panel.path)
             header: Item {
@@ -320,7 +336,26 @@ Item {
                         panel.refreshModel()
                 }
                 onListingRefreshRequested: nextcloudClient.loadDirectory(panel.path)
+                onDirectoryRefreshFinished: {
+                    if (requester === panel && sequence === panel.refreshSequence
+                            && panel.refreshing) {
+                        panel.refreshing = false
+                        fileList.PullToRefresh.refreshCompleted(success)
+                    }
+                }
+                onOnlineReadyChanged: {
+                    if (!nextcloudClient.onlineReady)
+                        panel.cancelRefresh()
+                }
             }
+        }
+    }
+
+    function cancelRefresh() {
+        if (refreshing) {
+            refreshing = false
+            refreshSequence++
+            fileList.PullToRefresh.refreshCompletedCustom("", "")
         }
     }
 

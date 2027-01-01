@@ -6,13 +6,23 @@
 #include <QMap>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 
 namespace SharedState {
 
 struct State {
     QMap<QString, SyncPlanner::Baseline> files;
     QSet<QString> directories;
-    QMap<QString, QByteArray> directoryEtags;
+    bool remoteIndexValid = false;
+    QByteArray remoteRootEtag;
+    QMap<QString, SyncPlanner::Remote> remoteFiles;
+    QMap<QString, SyncPlanner::Remote> remoteDirectories;
+    bool remoteScanPending = false;
+    QByteArray scanRootEtag;
+    QMap<QString, SyncPlanner::Remote> scanFiles;
+    QMap<QString, SyncPlanner::Remote> scanDirectories;
+    QStringList scanPendingDirectories;
+    QSet<QString> scanVisitedDirectories;
 };
 
 struct PendingRemoval {

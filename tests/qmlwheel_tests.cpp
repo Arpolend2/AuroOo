@@ -20,18 +20,22 @@ class ProgressClient : public QObject
     Q_PROPERTY(QVariantMap backgroundDownloadProgress READ backgroundDownloadProgress NOTIFY changed)
     Q_PROPERTY(QVariantMap uploadProgress READ uploadProgress NOTIFY changed)
     Q_PROPERTY(QVariantMap storageQuota READ storageQuota NOTIFY changed)
+    Q_PROPERTY(QString profileDisplayName READ profileDisplayName NOTIFY changed)
+    Q_PROPERTY(QUrl profileAvatarUrl READ profileAvatarUrl NOTIFY changed)
     Q_PROPERTY(QString lastActiveDirectory READ lastActiveDirectory NOTIFY changed)
     Q_PROPERTY(bool syncing READ syncing NOTIFY changed)
     Q_PROPERTY(bool backgroundSyncing READ backgroundSyncing NOTIFY changed)
     Q_PROPERTY(bool authenticated READ authenticated NOTIFY changed)
     Q_PROPERTY(bool onlineReady READ onlineReady NOTIFY changed)
     Q_PROPERTY(QString sessionNotice READ sessionNotice NOTIFY changed)
-    Q_PROPERTY(bool persistentFeaturesAvailable READ authenticated CONSTANT)
+    Q_PROPERTY(bool persistentFeaturesAvailable READ persistentFeaturesAvailable NOTIFY changed)
     Q_PROPERTY(bool hasOfflinePins READ authenticated CONSTANT)
-    Q_PROPERTY(bool busy READ busy CONSTANT)
+    Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool serverConnected READ serverConnected NOTIFY changed)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY changed)
     Q_PROPERTY(QString syncStatus READ syncStatus NOTIFY changed)
+    Q_PROPERTY(QString sharedSyncError READ sharedSyncError NOTIFY changed)
+    Q_PROPERTY(bool sharedReviewRequired READ sharedReviewRequired NOTIFY changed)
     Q_PROPERTY(QString secureStorageWarning READ secureStorageWarning NOTIFY changed)
     Q_PROPERTY(bool offlineListSynced READ offlineListSynced NOTIFY changed)
     Q_PROPERTY(bool offlineSyncFailed READ offlineSyncFailed NOTIFY changed)
@@ -46,13 +50,15 @@ public:
     QVariantMap backgroundProgress;
     QVariantMap uploads;
     QVariantMap quota;
+    QString profileName = QStringLiteral("Alice Example");
+    QUrl avatarUrl;
     QString lastDirectory;
     int quotaRequests = 0;
     int coverRequests = 0;
-    int sharedFolderRequests = 0;
     bool active = false;
     bool backgroundActive = false;
     bool folderOnly = false;
+    bool emptyFolder = false;
     bool pinned = false;
     bool explicitPin = false;
     bool connected = true;
@@ -61,8 +67,12 @@ public:
     bool fileOperation = false;
     bool online = true;
     bool authenticatedValue = true;
+    bool persistentAvailable = true;
+    bool busyValue = false;
     QString notice;
     QString syncStatusValue;
+    QString sharedSyncErrorValue;
+    bool reviewRequired = false;
     QString storageWarningValue;
     bool uploading = false;
     int syncRequests = 0;
@@ -73,6 +83,9 @@ public:
     QString lastSyncValue;
     QString error;
     QStringList loadedPaths;
+    QStringList refreshedPaths;
+    QObject *refreshRequester = nullptr;
+    int refreshSequence = 0;
     QString renamedPath;
     QString renamedName;
     QString deletedPath;
@@ -81,11 +94,14 @@ public:
     QVariantMap backgroundDownloadProgress() const { return backgroundProgress; }
     QVariantMap uploadProgress() const { return uploads; }
     QVariantMap storageQuota() const { return quota; }
+    QString profileDisplayName() const { return profileName; }
+    QUrl profileAvatarUrl() const { return avatarUrl; }
     QString lastActiveDirectory() const { return lastDirectory; }
     bool syncing() const { return active; }
     bool backgroundSyncing() const { return backgroundActive; }
     bool authenticated() const { return authenticatedValue; }
     bool onlineReady() const { return online; }
+    bool persistentFeaturesAvailable() const { return persistentAvailable; }
     QString sessionNotice() const { return notice; }
     bool serverConnected() const { return connected; }
     bool offlineListSynced() const { return synced; }
@@ -93,13 +109,23 @@ public:
     bool fileOperationInProgress() const { return fileOperation; }
     QString secureStorageWarning() const { return storageWarningValue; }
     QString syncStatus() const { return syncStatusValue; }
-    bool busy() const { return false; }
+    QString sharedSyncError() const { return sharedSyncErrorValue; }
+    bool sharedReviewRequired() const { return reviewRequired; }
+    bool busy() const { return busyValue; }
     QString errorMessage() const { return error; }
     QVariantList recentFiles() const { return recent; }
     QString lastSync() const { return lastSyncValue; }
     bool sharedScanBusy() const { return sharedBusy; }
     QVariantList sharedSyncChanges() const { return sharedChanges; }
     Q_INVOKABLE void loadDirectory(const QString &path) { loadedPaths.append(path); }
+    Q_INVOKABLE void refreshDirectory(const QString &path, QObject *requester, int sequence)
+    {
+        refreshedPaths.append(path);
+        refreshRequester = requester;
+        refreshSequence = sequence;
+        if (!online)
+            emit directoryRefreshFinished(requester, sequence, false);
+    }
     Q_INVOKABLE void renameRemoteFile(const QString &path, const QString &name, bool)
     { renamedPath = path; renamedName = name; }
     Q_INVOKABLE void deleteRemoteFile(const QString &path, bool) { deletedPath = path; }
@@ -108,13 +134,14 @@ public:
     Q_INVOKABLE void refreshQuota() { ++quotaRequests; }
     Q_INVOKABLE void setLastActiveDirectory(const QString &path) { lastDirectory = path; }
     Q_INVOKABLE void requestCoverUpload() { ++coverRequests; emit coverUploadRequested(); }
-    Q_INVOKABLE void openSharedSyncFolder() { ++sharedFolderRequests; }
     Q_INVOKABLE void syncNow() { ++syncRequests; }
     Q_INVOKABLE void previewSharedSync() { ++syncRequests; }
     Q_INVOKABLE void confirmSharedSync() { ++confirmRequests; }
     Q_INVOKABLE void cancelSharedReview() {}
     Q_INVOKABLE QVariantList filesForPath(const QString &) const
     {
+        if (emptyFolder)
+            return {};
         if (!customFiles.isEmpty())
             return customFiles;
         if (uploading)
@@ -135,8 +162,12 @@ signals:
     void changed();
     void filesChanged();
     void directoryChanged(const QString &path);
+    void directoryRefreshFinished(QObject *requester, int sequence, bool success);
+    void onlineReadyChanged();
     void authenticatedChanged();
     void listingRefreshRequested();
+    void syncStatusNotificationRequested(const QString &message);
+    void noticeNotificationRequested(const QString &message);
     void coverUploadRequested();
     void sharedReviewReady();
     void sharedSyncApplied();
@@ -166,8 +197,137 @@ class QmlWheelTests : public QObject
             findVisualItems(child, name, items);
     }
 
+#ifndef NAVIGATION_TESTS_ONLY
+    void verifyAppBarLayout(const QSize &size, bool online,
+                            const QString &profileName = QStringLiteral("Alice Example"))
+    {
+        if (size.width() > 800 && QGuiApplication::platformName() == QStringLiteral("minimal"))
+            QSKIP("The minimal platform cannot render the window to polish a resized layout");
+        const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
+        const QString url = QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/pages/FilesPage.qml"))).toString();
+        ProgressClient client;
+        client.profileName = profileName;
+        client.online = online;
+        client.quota = QVariantMap{{"used", 1610612736}, {"total", 4294967296LL},
+                                   {"unlimited", false}};
+        QQuickView view;
+        view.rootContext()->setContextProperty(QStringLiteral("nextcloudClient"), &client);
+        view.setResizeMode(QQuickView::SizeRootObjectToView);
+        view.resize(size);
+        QQmlComponent *component = new QQmlComponent(view.engine(), &view);
+        component->setData(QStringLiteral(
+            "import QtQuick 2.0\n"
+            "import Sailfish.Silica 1.0\n"
+            "ApplicationWindow { initialPage: \"%1\" }\n").arg(url).toUtf8(),
+            QUrl::fromLocalFile(source.absoluteFilePath(
+                QStringLiteral("../../qml/pages/AppBarGeometryTest.qml"))));
+        QObject *window = component->create(view.rootContext());
+        QVERIFY2(window, qPrintable(component->errorString()));
+        view.setContent(QUrl(), component, window);
+        QQuickItem *bar = nullptr;
+        QTRY_VERIFY((bar = findVisualItem(view.rootObject(), QStringLiteral("filesAppBar"))));
+        QList<QQuickItem *> buttons;
+        for (const QString &name : {QStringLiteral("storageAction"),
+                                    QStringLiteral("uploadAction"),
+                                    QStringLiteral("syncNowAction"),
+                                    QStringLiteral("reconnectAction"),
+                                    QStringLiteral("profileAction")}) {
+            QQuickItem *button = findVisualItem(bar, name);
+            QVERIFY(button);
+            if (button->isVisible())
+                buttons.append(button);
+        }
+        QTRY_VERIFY(buttons.last()->width() > 0);
+        QTest::qWait(100);
+        QQuickItem *storage = findVisualItem(bar, QStringLiteral("storageAction"));
+        QVERIFY(storage);
+        QQuickItem *profile = findVisualItem(bar, QStringLiteral("profileAction"));
+        QVERIFY(profile);
+        QQuickItem *profileLabel = findVisualItem(profile, QStringLiteral("profileLabel"));
+        QVERIFY(profileLabel);
+        QCOMPARE(profileLabel->property("text").toString(), client.profileName);
+        const bool labelsVisible = profileLabel->isVisible();
+        QCOMPARE(profile->property("context").toString(),
+                 labelsVisible ? QString() : client.profileName);
+        for (const QString &name : {QStringLiteral("uploadAction"),
+                                    online ? QStringLiteral("syncNowAction")
+                                           : QStringLiteral("reconnectAction")}) {
+            QQuickItem *button = findVisualItem(bar, name);
+            QVERIFY(button);
+            QCOMPARE(button->property("context").toString().isEmpty(), labelsVisible);
+        }
+        QCOMPARE(storage->property("context").toString().isEmpty(), labelsVisible);
+        QQuickItem *label = findVisualItem(storage, QStringLiteral("storageUsageLabel"));
+        QQuickItem *icon = findVisualItem(storage, QStringLiteral("storageDiskIcon"));
+        QQuickItem *track = findVisualItem(storage, QStringLiteral("storageProgressTrack"));
+        QVERIFY(label);
+        QVERIFY(icon);
+        QVERIFY(track);
+        const QRectF labelRect = label->mapRectToItem(storage, label->boundingRect());
+        const QRectF iconRect = icon->mapRectToItem(storage, icon->boundingRect());
+        QVERIFY(labelRect.left() >= 0);
+        QVERIFY(labelRect.right() <= storage->width());
+        QVERIFY(labelRect.top() >= 0);
+        QVERIFY(labelRect.bottom() <= storage->height());
+        QVERIFY(iconRect.left() >= 0);
+        QVERIFY(iconRect.right() <= storage->width());
+        QVERIFY(iconRect.top() >= 0);
+        QVERIFY(iconRect.bottom() <= storage->height());
+        QVERIFY2(label->width() >= label->implicitWidth(),
+                 qPrintable(QStringLiteral("storage label width %1, implicit %2, button %3")
+                            .arg(label->width()).arg(label->implicitWidth()).arg(storage->width())));
+        if (track->isVisible()) {
+            const QRectF trackRect = track->mapRectToItem(storage, track->boundingRect());
+            QVERIFY(trackRect.left() >= 0);
+            QVERIFY(trackRect.right() <= storage->width());
+            QVERIFY(trackRect.top() >= 0);
+            QVERIFY(trackRect.bottom() <= storage->height());
+            QVERIFY(track->width() >= storage->width() * 0.7);
+        }
+        for (int i = 0; i < buttons.size(); ++i) {
+            const QRectF first = buttons[i]->mapRectToItem(bar, buttons[i]->boundingRect());
+            QVERIFY(first.left() >= 0);
+            QVERIFY(first.right() <= bar->width());
+            for (int j = i + 1; j < buttons.size(); ++j) {
+                const QRectF second = buttons[j]->mapRectToItem(bar, buttons[j]->boundingRect());
+                QVERIFY2(!first.intersects(second), qPrintable(QStringLiteral(
+                    "%1 overlaps %2").arg(buttons[i]->objectName(), buttons[j]->objectName())));
+            }
+        }
+    }
+#endif
+
 private slots:
 #ifndef NAVIGATION_TESTS_ONLY
+    void syncReviewTranslations()
+    {
+        QTranslator translator;
+        const QFileInfo catalog(QStringLiteral(RUSSIAN_CATALOG_PATH));
+        QVERIFY(translator.load(QLocale(QStringLiteral("ru_RU")),
+                                QStringLiteral("nextaurocloud"),
+                                QStringLiteral("_"), catalog.absolutePath()));
+        QCOMPARE(translator.translate("SyncReviewPage", "Apply"),
+                 QString::fromUtf8("Применить"));
+        QCOMPARE(translator.translate("SyncReviewPage", "Create on server"),
+                 QString::fromUtf8("Создать на сервере"));
+        QCOMPARE(translator.translate("SyncReviewPage", "Delete from server"),
+                 QString::fromUtf8("Удалить с сервера"));
+        QCOMPARE(translator.translate("SyncReviewPage", "Conflict"),
+                 QString::fromUtf8("Конфликт"));
+    }
+
+    void appBarRetryTranslation()
+    {
+        QTranslator translator;
+        const QFileInfo catalog(QStringLiteral(RUSSIAN_CATALOG_PATH));
+        QVERIFY(translator.load(QLocale(QStringLiteral("ru_RU")),
+                                QStringLiteral("nextaurocloud"),
+                                QStringLiteral("_"), catalog.absolutePath()));
+        QCOMPARE(translator.translate("FilesPage", "Retry"),
+                 QString::fromUtf8("Повторить"));
+    }
+
     void russianCatalogLoads()
     {
         QTranslator translator;
@@ -189,8 +349,8 @@ private slots:
                  QString::fromUtf8("Всегда хранить на устройстве"));
         QCOMPARE(translator.translate("FilesPage", "Files"),
                  QString::fromUtf8("Файлы"));
-        QCOMPARE(translator.translate("FilesPage", "More"),
-                 QString::fromUtf8("Ещё"));
+        QCOMPARE(translator.translate("FilesPage", "Account"),
+                 QString::fromUtf8("Аккаунт"));
         QCOMPARE(translator.translate("FilesPage", "Sign out"),
                  QString::fromUtf8("Выйти"));
         QCOMPARE(translator.translate("FilesPage", "Storage information unavailable"),
@@ -199,19 +359,16 @@ private slots:
                  QString::fromUtf8("%1/%2 ГБ занято"));
         QCOMPARE(translator.translate("FilesPage", "%1 GB used"),
                  QString::fromUtf8("%1 ГБ занято"));
-        QCOMPARE(translator.translate("FilesPage", "Session status"),
-                 QString::fromUtf8("Состояние сеанса"));
+        QCOMPARE(translator.translate("FilesPage", "Synchronization ready"),
+                 QString::fromUtf8("Синхронизация готова"));
         QCOMPARE(translator.translate("FilesPage", "Synchronization"),
                  QString::fromUtf8("Синхронизация"));
         QCOMPARE(translator.translate("FilesPage", "Storage warning"),
                  QString::fromUtf8("Предупреждение хранилища"));
         QCOMPARE(translator.translate("FilesPage", "Error"),
                  QString::fromUtf8("Ошибка"));
-        QCOMPARE(translator.translate("SyncReviewPage", "Download to device"),
-                 QString::fromUtf8("Скачать на устройство"));
-        QCOMPARE(translator.translate("SyncReviewPage",
-                     "The local and server versions differ. This conflict is not resolved automatically."),
-                 QString::fromUtf8("Локальная версия отличается от серверной. Этот конфликт не разрешается автоматически."));
+        QCOMPARE(translator.translate("SyncReviewPage", "Download"),
+                 QString::fromUtf8("Скачать"));
         QVERIFY(translator.translate("NextcloudClient",
                    "Could not restore sign-in: %1. Showing saved folders and offline files.")
                 .contains(QStringLiteral("%1")));
@@ -227,18 +384,76 @@ private slots:
         page.setResizeMode(QQuickView::SizeRootObjectToView);
         page.resize(800, 800);
         const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
-        page.setSource(QUrl::fromLocalFile(source.absoluteFilePath(
-            QStringLiteral("../../qml/pages/FilesPage.qml"))));
-        QVERIFY2(page.status() == QQuickView::Ready, qPrintable(page.errors().isEmpty()
-                 ? QString() : page.errors().first().toString()));
+        QQmlComponent *component = new QQmlComponent(page.engine(), &page);
+        const QString url = QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/pages/FilesPage.qml"))).toString();
+        component->setData(QStringLiteral(
+            "import QtQuick 2.0\n"
+            "import Sailfish.Silica 1.0\n"
+            "ApplicationWindow { initialPage: \"%1\" }\n").arg(url).toUtf8(),
+            QUrl::fromLocalFile(source.absoluteFilePath(
+                QStringLiteral("../../qml/pages/AppBarInformationTest.qml"))));
+        QObject *window = component->create(page.rootContext());
+        QVERIFY2(window, qPrintable(component->errorString()));
+        page.setContent(QUrl(), component, window);
         QQuickItem *appBar = findVisualItem(page.rootObject(), QStringLiteral("filesAppBar"));
         QVERIFY(appBar);
         QVERIFY(appBar->property("headerText").toString().isEmpty());
         QVERIFY(appBar->property("subHeaderText").toString().isEmpty());
-        QVERIFY(findVisualItem(appBar, QStringLiteral("storageAction")));
+        QQuickItem *pattern = findVisualItem(page.rootObject(),
+                                             QStringLiteral("appBarBackgroundPattern"));
+        QVERIFY(pattern);
+        QQuickItem *storage = findVisualItem(appBar, QStringLiteral("storageAction"));
+        QVERIFY(storage);
+        QQuickItem *buttonRow = storage->parentItem();
+        QVERIFY(buttonRow);
+        QCOMPARE(pattern->parentItem(), buttonRow->parentItem());
+        QVERIFY(pattern->z() < buttonRow->z());
+        QQuickItem *tile = findVisualItem(pattern, QStringLiteral("cloudTile"));
+        QVERIFY(tile);
+        QTRY_COMPARE(tile->property("status").toInt(), 1);
+        QTRY_VERIFY(pattern->height() > 0);
+        QVERIFY(tile->implicitWidth() > 0);
+        QVERIFY(tile->implicitHeight() > 0);
+        const QRectF rendered = tile->mapRectToItem(tile->parentItem(),
+            QRectF(0, 0, tile->implicitWidth(), tile->implicitHeight()));
+        QVERIFY(qAbs(rendered.width() / rendered.height()
+                     - tile->implicitWidth() / tile->implicitHeight()) < 0.001);
+        QVERIFY(qAbs(rendered.height() - 2 * pattern->height()) < 0.01);
+        QVERIFY(qAbs(rendered.center().y() - pattern->height() / 2) < 0.01);
+        QCOMPARE(pattern->width(), pattern->parentItem()->width());
+        QCOMPARE(pattern->height(), pattern->parentItem()->height());
         QVERIFY(findVisualItem(appBar, QStringLiteral("uploadAction")));
         QVERIFY(findVisualItem(appBar, QStringLiteral("syncNowAction")));
-        QVERIFY(findVisualItem(appBar, QStringLiteral("moreAction")));
+        QQuickItem *profile = findVisualItem(appBar, QStringLiteral("profileAction"));
+        QVERIFY(profile);
+        QQuickItem *filesRoot = findVisualItem(page.rootObject(), QStringLiteral("filesPage"));
+        QQuickItem *upload = findVisualItem(appBar, QStringLiteral("uploadAction"));
+        QVERIFY(filesRoot);
+        QVERIFY(upload);
+        appBar->setWidth(3000);
+        QTRY_VERIFY(filesRoot->property("showAppBarLabels").toBool());
+        QVERIFY(!upload->property("text").toString().isEmpty());
+        appBar->setWidth(250);
+        QTRY_VERIFY(!filesRoot->property("showAppBarLabels").toBool());
+        QVERIFY(upload->property("text").toString().isEmpty());
+        QVERIFY(!findVisualItem(profile, QStringLiteral("profileLabel"))->isVisible());
+        QVERIFY(!findVisualItem(appBar, QStringLiteral("moreAction")));
+        QQuickItem *avatar = findVisualItem(profile, QStringLiteral("profileAvatar"));
+        QVERIFY(avatar);
+        client.profileName = QStringLiteral("Alice Updated");
+        client.avatarUrl = QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/icons/appbar-pattern.png")));
+        emit client.changed();
+        QCOMPARE(profile->property("displayName").toString(), client.profileName);
+        QTRY_COMPARE(avatar->property("status").toInt(), 1);
+        QObject *profilePopup = page.rootObject()->findChild<QObject *>(QStringLiteral("profilePopup"));
+        QVERIFY(profilePopup);
+        QCOMPARE(profilePopup->property("headerText").toString(), client.profileName);
+        QSignalSpy opening(profilePopup, SIGNAL(aboutToShow()));
+        QVERIFY(QMetaObject::invokeMethod(profile, "clicked", Qt::DirectConnection,
+                                           Q_ARG(QQuickMouseEvent *, nullptr)));
+        QTRY_COMPARE(opening.count(), 1);
         QObject *signOut = page.rootObject()->findChild<QObject *>(QStringLiteral("signOutAction"));
         QVERIFY(signOut);
         QCOMPARE(signOut->property("text").toString(), QStringLiteral("Sign out"));
@@ -247,6 +462,104 @@ private slots:
         emit client.changed();
         QVERIFY(!signOut->property("enabled").toBool());
         QCoreApplication::setApplicationVersion(previousVersion);
+    }
+
+    void appBarPortraitOnlineLayout() { verifyAppBarLayout(QSize(480, 800), true); }
+    void appBarPortraitOfflineLayout() { verifyAppBarLayout(QSize(480, 800), false); }
+    void appBarLandscapeOnlineLayout() { verifyAppBarLayout(QSize(1200, 800), true); }
+    void appBarLandscapeOfflineLayout() { verifyAppBarLayout(QSize(1200, 800), false); }
+    void appBarLongProfileNameLayout()
+    {
+        verifyAppBarLayout(QSize(1200, 800), true,
+                           QStringLiteral("A very long profile name that should not overlap other actions"));
+    }
+
+    void appBarShowsConnectionAndSyncState()
+    {
+        ProgressClient client;
+        client.online = false;
+        client.busyValue = true;
+        const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
+        const QString url = QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/pages/FilesPage.qml"))).toString();
+        QQuickView view;
+        view.rootContext()->setContextProperty(QStringLiteral("nextcloudClient"), &client);
+        view.resize(480, 800);
+        QQmlComponent *component = new QQmlComponent(view.engine(), &view);
+        component->setData(QStringLiteral(
+            "import QtQuick 2.0\n"
+            "import Sailfish.Silica 1.0\n"
+            "ApplicationWindow { initialPage: \"%1\" }\n").arg(url).toUtf8(),
+            QUrl::fromLocalFile(source.absoluteFilePath(
+                QStringLiteral("../../qml/pages/AppBarStatusTest.qml"))));
+        QObject *window = component->create(view.rootContext());
+        QVERIFY2(window, qPrintable(component->errorString()));
+        view.setContent(QUrl(), component, window);
+        QQuickItem *bar = nullptr;
+        QTRY_VERIFY((bar = findVisualItem(view.rootObject(), QStringLiteral("filesAppBar"))));
+        QQuickItem *sync = findVisualItem(bar, QStringLiteral("syncNowAction"));
+        QQuickItem *reconnect = findVisualItem(bar, QStringLiteral("reconnectAction"));
+        QVERIFY(sync);
+        QVERIFY(reconnect);
+        QQuickItem *syncDot = findVisualItem(sync, QStringLiteral("syncStatusIndicator"));
+        QQuickItem *reconnectDot = findVisualItem(reconnect, QStringLiteral("reconnectStatusIndicator"));
+        QVERIFY(syncDot);
+        QVERIFY(reconnectDot);
+        QVERIFY(sync->isVisible());
+        QVERIFY(!sync->property("enabled").toBool());
+        QVERIFY(!reconnect->isVisible());
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#ffcc00")));
+        client.online = true;
+        client.busyValue = false;
+        emit client.changed();
+        for (QQuickItem *dot : {syncDot, reconnectDot}) {
+            QTRY_COMPARE(dot->y(), qreal(0));
+            QTRY_COMPARE(dot->x() + dot->width(), dot->parentItem()->width());
+            QQmlExpression borderWidth(QQmlEngine::contextForObject(dot), dot,
+                                       QStringLiteral("border.width"));
+            QCOMPARE(borderWidth.evaluate().toInt(), 0);
+            QVERIFY(!borderWidth.hasError());
+        }
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#35c759")));
+        client.online = false;
+        client.busyValue = true;
+        client.notice = QStringLiteral("Saved folders are available offline");
+        client.syncStatusValue = QStringLiteral("Synchronization in progress");
+        emit client.changed();
+        QVERIFY(sync->isVisible());
+        QVERIFY(!sync->property("enabled").toBool());
+        QVERIFY(!reconnect->isVisible());
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#ffcc00")));
+        client.busyValue = false;
+        emit client.changed();
+        QVERIFY(!sync->isVisible());
+        QVERIFY(reconnect->isVisible());
+        QVERIFY(reconnect->property("enabled").toBool());
+        QCOMPARE(reconnect->property("context").toString(), QStringLiteral("Retry connection"));
+        QCOMPARE(reconnectDot->property("color").value<QColor>(), QColor(QStringLiteral("#ff453a")));
+        client.online = true;
+        client.active = true;
+        emit client.changed();
+        QVERIFY(sync->isVisible());
+        QVERIFY(!reconnect->isVisible());
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#ffcc00")));
+        client.active = false;
+        client.failed = true;
+        emit client.changed();
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#ff453a")));
+        client.failed = false;
+        client.sharedSyncErrorValue = QStringLiteral("Background check failed");
+        emit client.changed();
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#ff453a")));
+        QCOMPARE(sync->property("context").toString(), QStringLiteral("Sync now"));
+        client.sharedSyncErrorValue.clear();
+        client.reviewRequired = true;
+        emit client.changed();
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#ffcc00")));
+        QCOMPARE(sync->property("context").toString(), QStringLiteral("Sync now"));
+        client.reviewRequired = false;
+        emit client.changed();
+        QCOMPARE(syncDot->property("color").value<QColor>(), QColor(QStringLiteral("#35c759")));
     }
 
     void loadApplicationComponents()
@@ -387,26 +700,12 @@ private slots:
         QVERIFY(coverAction);
         QVERIFY(QMetaObject::invokeMethod(coverAction, "triggered"));
         QCOMPARE(client.coverRequests, 1);
-        QObject *sharedFolderAction =
-            cover.rootObject()->property("sharedFolderAction").value<QObject *>();
-        QVERIFY(sharedFolderAction);
-        QVERIFY(QMetaObject::invokeMethod(sharedFolderAction, "triggered"));
-        QCOMPARE(client.sharedFolderRequests, 1);
         client.authenticatedValue = false;
         emit client.changed();
         QObject *uploadActions =
             cover.rootObject()->findChild<QObject *>(QStringLiteral("uploadCoverActions"));
-        QObject *fallbackActions =
-            cover.rootObject()->findChild<QObject *>(QStringLiteral("sharedFolderFallbackActions"));
         QVERIFY(uploadActions);
-        QVERIFY(fallbackActions);
         QTRY_VERIFY(!uploadActions->property("enabled").toBool());
-        QTRY_VERIFY(fallbackActions->property("enabled").toBool());
-        QObject *fallbackAction =
-            cover.rootObject()->findChild<QObject *>(QStringLiteral("openSharedFolderFallbackAction"));
-        QVERIFY(fallbackAction);
-        QVERIFY(QMetaObject::invokeMethod(fallbackAction, "triggered"));
-        QCOMPARE(client.sharedFolderRequests, 2);
         client.authenticatedValue = true;
         emit client.changed();
         QQuickItem *coverBar = nullptr;
@@ -610,16 +909,25 @@ private slots:
         page.setResizeMode(QQuickView::SizeRootObjectToView);
         page.resize(800, 800);
         const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
-        page.setSource(QUrl::fromLocalFile(source.absoluteFilePath(
-            QStringLiteral("../../qml/pages/FilesPage.qml"))));
-        QVERIFY2(page.status() == QQuickView::Ready, qPrintable(page.errors().isEmpty()
-                 ? QString() : page.errors().first().toString()));
+        QQmlComponent *component = new QQmlComponent(page.engine(), &page);
+        const QString url = QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/pages/FilesPage.qml"))).toString();
+        component->setData(QStringLiteral(
+            "import QtQuick 2.0\n"
+            "import Sailfish.Silica 1.0\n"
+            "ApplicationWindow { initialPage: \"%1\" }\n").arg(url).toUtf8(),
+            QUrl::fromLocalFile(source.absoluteFilePath(
+                QStringLiteral("../../qml/pages/AppBarQuotaTest.qml"))));
+        QObject *window = component->create(page.rootContext());
+        QVERIFY2(window, qPrintable(component->errorString()));
+        page.setContent(QUrl(), component, window);
+        QQuickItem *bar = findVisualItem(page.rootObject(), QStringLiteral("filesAppBar"));
+        QVERIFY(bar);
+        bar->setWidth(3000);
         QObject *syncAction = page.rootObject()->findChild<QObject *>(
             QStringLiteral("syncNowAction"));
         QVERIFY(syncAction);
-        QString context = syncAction->property("context").toString();
-        QVERIFY(context.startsWith(QStringLiteral("Sync now\nLast synced: ")));
-        QVERIFY(!context.contains(QStringLiteral("Storage")));
+        QVERIFY(syncAction->property("context").toString().isEmpty());
         QQuickItem *storage = findVisualItem(page.rootObject(), QStringLiteral("storageAction"));
         QVERIFY(storage);
         QQuickItem *label = findVisualItem(storage, QStringLiteral("storageUsageLabel"));
@@ -631,21 +939,18 @@ private slots:
         QVERIFY(track);
         QVERIFY(fill);
         QVERIFY(!track->isVisible());
-        QCOMPARE(storage->property("context").toString(),
-                 QStringLiteral("Storage information unavailable"));
+        QVERIFY(storage->property("context").toString().isEmpty());
         QCOMPARE(label->property("text").toString(), QStringLiteral("—"));
         client.quota = QVariantMap{{"used", 1610612736}, {"total", 4294967296LL},
                                    {"available", 2684354560LL},
                                    {"unlimited", false}};
         emit client.changed();
-        context = storage->property("context").toString();
-        QCOMPARE(context, QStringLiteral("1.5/4.0 GB used"));
+        QVERIFY(storage->property("context").toString().isEmpty());
         QCOMPARE(label->property("text").toString(), QStringLiteral("1.5/4.0 GB used"));
         QVERIFY(!track->isVisible());
         client.quota = QVariantMap{{"used", 1024}, {"unlimited", true}};
         emit client.changed();
-        context = storage->property("context").toString();
-        QCOMPARE(context, QStringLiteral("0.0 GB used"));
+        QVERIFY(storage->property("context").toString().isEmpty());
         QCOMPARE(label->property("text").toString(), QStringLiteral("0.0 GB used"));
         QVERIFY(!storage->property("hasLimit").toBool());
         client.quota = QVariantMap{{"used", 5}, {"total", 0}, {"available", 0},
@@ -659,15 +964,8 @@ private slots:
         QCOMPARE(label->property("text").toString(), QStringLiteral("5.0/4.0 GB used"));
         QCOMPARE(storage->property("fraction").toReal(), 1.0);
 
-        QQuickView narrowPage;
-        narrowPage.rootContext()->setContextProperty(QStringLiteral("nextcloudClient"), &client);
-        narrowPage.setResizeMode(QQuickView::SizeRootObjectToView);
-        narrowPage.resize(480, 800);
-        narrowPage.setSource(QUrl::fromLocalFile(source.absoluteFilePath(
-            QStringLiteral("../../qml/pages/FilesPage.qml"))));
-        QVERIFY2(narrowPage.status() == QQuickView::Ready, qPrintable(narrowPage.errors().isEmpty()
-                 ? QString() : narrowPage.errors().first().toString()));
-        QQuickItem *narrowStorage = findVisualItem(narrowPage.rootObject(),
+        bar->setWidth(250);
+        QQuickItem *narrowStorage = findVisualItem(page.rootObject(),
                                                    QStringLiteral("storageAction"));
         QVERIFY(narrowStorage);
         QQuickItem *narrowLabel = findVisualItem(narrowStorage,
@@ -676,7 +974,7 @@ private slots:
                                                  QStringLiteral("storageProgressTrack"));
         QVERIFY(narrowLabel);
         QVERIFY(narrowTrack);
-        QCOMPARE(narrowLabel->property("text").toString(), QStringLiteral("100%"));
+        QTRY_COMPARE(narrowLabel->property("text").toString(), QStringLiteral("100%"));
         QVERIFY(narrowTrack->isVisible());
         QCOMPARE(narrowStorage->property("context").toString(),
                  QStringLiteral("5.0/4.0 GB used"));
@@ -717,13 +1015,9 @@ private slots:
         QQuickItem *splitView = nullptr;
         QTRY_VERIFY((splitView = findVisualItem(root,
             QStringLiteral("fileBrowserSplitView"))));
-        QQuickItem *sessionNotification = findVisualItem(
-            root, QStringLiteral("sessionNoticeNotification"));
-        QVERIFY(sessionNotification);
-        QCOMPARE(sessionNotification->property("text").toString(),
-                 QStringLiteral("Saved folders are available offline"));
         QQuickItem *syncNotification = findVisualItem(root,
             QStringLiteral("syncStatusNotification"));
+        QVERIFY(!findVisualItem(root, QStringLiteral("sessionNoticeNotification")));
         QQuickItem *storageNotification = findVisualItem(root,
             QStringLiteral("storageWarningNotification"));
         QQuickItem *errorNotification = findVisualItem(root,
@@ -731,8 +1025,7 @@ private slots:
         QVERIFY(syncNotification);
         QVERIFY(storageNotification);
         QVERIFY(errorNotification);
-        QCOMPARE(syncNotification->property("text").toString(),
-                 QStringLiteral("Synchronization completed"));
+        QCOMPARE(syncNotification->property("text").toString(), QString());
         QCOMPARE(storageNotification->property("text").toString(),
                  QStringLiteral("Secure storage warning"));
         QCOMPARE(errorNotification->property("text").toString(),
@@ -759,12 +1052,13 @@ private slots:
         QVERIFY(reconnect);
         QVERIFY(reconnect->isVisible());
         QVERIFY(reconnect->property("enabled").toBool());
-        QCOMPARE(reconnect->property("context").toString(), QStringLiteral("Retry connection"));
+        QCOMPARE(reconnect->property("context").toString(),
+                 reconnect->property("text").toString().isEmpty()
+                     ? QStringLiteral("Retry connection") : QString());
         QVERIFY(appBar->property("headerText").toString().isEmpty());
         client.online = true;
         client.notice.clear();
         emit client.changed();
-        QCOMPARE(sessionNotification->property("text").toString(), QString());
         QVERIFY(!reconnect->isVisible());
         QQuickItem *syncAction = findVisualItem(appBar, QStringLiteral("syncNowAction"));
         QVERIFY(syncAction);
@@ -790,6 +1084,86 @@ private slots:
                     Q_ARG(QString, QString())));
         QCOMPARE(root->property("activePath").toString(), QString());
         QVERIFY(appBar->property("headerText").toString().isEmpty());
+    }
+
+    void folderAndReviewPanelWidths()
+    {
+        ProgressClient client;
+        client.sharedChanges = {
+            QVariantMap{{"path", "new.txt"}, {"action", "create-placeholder"}}
+        };
+        const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
+        const QString url = QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/pages/FilesPage.qml"))).toString();
+        QQuickView view;
+        view.rootContext()->setContextProperty(QStringLiteral("nextcloudClient"), &client);
+        view.setResizeMode(QQuickView::SizeRootObjectToView);
+        view.resize(800, 600);
+        QQmlComponent *component = new QQmlComponent(view.engine(), &view);
+        component->setData(QStringLiteral(
+            "import QtQuick 2.0\n"
+            "import Sailfish.Silica 1.0\n"
+            "ApplicationWindow { initialPage: \"%1\" }\n").arg(url).toUtf8(),
+            QUrl::fromLocalFile(source.absoluteFilePath(
+                QStringLiteral("../../qml/pages/SplitWidthsTest.qml"))));
+        QObject *window = component->create(view.rootContext());
+        QVERIFY2(window, qPrintable(component->errorString()));
+        view.setContent(QUrl(), component, window);
+        const bool canCheckGeometry = QGuiApplication::platformName() != QStringLiteral("minimal");
+        if (canCheckGeometry)
+            view.show();
+        QQuickItem *page = nullptr;
+        QTRY_VERIFY((page = findVisualItem(view.rootObject(), QStringLiteral("filesPage"))));
+        page->setProperty("orientation", int(Qt::LandscapeOrientation));
+        QQuickItem *split = findVisualItem(page, QStringLiteral("fileBrowserSplitView"));
+        QQuickItem *first = findVisualItem(page, QStringLiteral("fileBrowserPanel"));
+        QVERIFY(split);
+        QVERIFY(first);
+        QVERIFY(QMetaObject::invokeMethod(first, "folderActivated",
+                    Q_ARG(QString, QStringLiteral("folder")), Q_ARG(QString, QString())));
+        QTRY_COMPARE(split->property("count").toInt(), 2);
+        auto evaluate = [page](const QString &expression) {
+            QQmlExpression expr(QQmlEngine::contextForObject(page), page, expression);
+            const QVariant result = expr.evaluate();
+            if (expr.hasError())
+                qWarning() << expr.error();
+            return result;
+        };
+        QCOMPARE(evaluate(QStringLiteral("splitView.get(0).SplitView.columnSpan")).toInt(), 6);
+        QCOMPARE(evaluate(QStringLiteral("splitView.get(1).SplitView.columnSpan")).toInt(), 6);
+        QQuickItem *second = qobject_cast<QQuickItem *>(
+            evaluate(QStringLiteral("splitView.get(1)")).value<QObject *>());
+        QVERIFY(second);
+        if (canCheckGeometry) {
+            QTRY_VERIFY(first->width() > 0 && second->width() > 0);
+            QTRY_VERIFY(qAbs(first->width() - second->width()) < 2);
+        }
+
+        emit client.sharedReviewReady();
+        QTRY_COMPARE(split->property("count").toInt(), 3);
+        QCOMPARE(evaluate(QStringLiteral("splitView.get(1).SplitView.columnSpan")).toInt(), 8);
+        QCOMPARE(evaluate(QStringLiteral("splitView.get(2).SplitView.columnSpan")).toInt(), 4);
+        QQuickItem *review = findVisualItem(page, QStringLiteral("syncReviewPane"));
+        QVERIFY(review);
+        if (canCheckGeometry)
+            QTRY_VERIFY(qAbs(review->width() / split->width() - 1.0 / 3.0) < 0.02);
+        emit client.sharedSyncApplied();
+        QTRY_COMPARE(split->property("count").toInt(), 2);
+        QTRY_COMPARE(evaluate(QStringLiteral("splitView.get(1).SplitView.columnSpan")).toInt(), 6);
+        if (canCheckGeometry)
+            QTRY_VERIFY(qAbs(first->width() - second->width()) < 2);
+
+        emit client.sharedReviewReady();
+        QTRY_COMPARE(split->property("count").toInt(), 3);
+        QCOMPARE(evaluate(QStringLiteral("splitView.get(1).SplitView.columnSpan")).toInt(), 8);
+        evaluate(QStringLiteral("splitView.pop(splitView.get(1), SplitView.Immediate)"));
+        QTRY_COMPARE(split->property("count").toInt(), 2);
+        QTRY_COMPARE(evaluate(QStringLiteral("splitView.get(1).SplitView.columnSpan")).toInt(), 6);
+
+        page->setProperty("orientation", int(Qt::PortraitOrientation));
+        QTRY_COMPARE(split->property("maxActiveItems").toInt(), 1);
+        if (canCheckGeometry)
+            QTRY_VERIFY(qAbs(second->width() - split->width()) < 2);
     }
 
     void syncReviewIsConnectedToClient()
@@ -819,6 +1193,9 @@ private slots:
         QVERIFY(root);
         QQuickItem *filesPage = nullptr;
         QTRY_VERIFY((filesPage = findVisualItem(root, QStringLiteral("filesAppBar"))));
+        QQuickItem *filesRoot = findVisualItem(root, QStringLiteral("filesPage"));
+        QVERIFY(filesRoot);
+        filesRoot->setProperty("orientation", int(Qt::LandscapeOrientation));
         QQuickItem *sync = findVisualItem(filesPage, QStringLiteral("syncNowAction"));
         QVERIFY(sync);
         QVERIFY(QMetaObject::invokeMethod(sync, "clicked", Qt::DirectConnection,
@@ -827,8 +1204,37 @@ private slots:
         emit client.sharedReviewReady();
         QQuickItem *review = nullptr;
         QTRY_VERIFY((review = findVisualItem(root, QStringLiteral("syncReviewPage"))));
+        QQuickItem *pane = findVisualItem(root, QStringLiteral("syncReviewPane"));
+        QQuickItem *browser = findVisualItem(root, QStringLiteral("fileBrowserPanel"));
+        QQuickItem *split = findVisualItem(root, QStringLiteral("fileBrowserSplitView"));
+        QVERIFY(pane);
+        QVERIFY(browser);
+        QVERIFY(split);
+        filesPage = findVisualItem(root, QStringLiteral("filesAppBar"));
+        QVERIFY(filesPage);
+        if (QGuiApplication::platformName() != QStringLiteral("minimal")) {
+            QTRY_VERIFY(browser->width() > pane->width());
+            QTRY_VERIFY(qAbs(pane->width() / split->width() - 1.0 / 3.0) < 0.1);
+        }
         QCOMPARE(review->property("changes").toList(), client.sharedChanges);
-        QVERIFY(QMetaObject::invokeMethod(review, "accepted"));
+        QQuickItem *confirm = findVisualItem(review, QStringLiteral("confirmSyncChanges"));
+        QVERIFY(confirm);
+        QVERIFY(review->property("attachedToClient").toBool());
+        QTRY_VERIFY(confirm->property("enabled").toBool());
+        client.sharedBusy = true;
+        emit client.changed();
+        QTRY_VERIFY(!review->property("actionAvailable").toBool());
+        QTRY_VERIFY(!confirm->property("enabled").toBool());
+        client.sharedBusy = false;
+        emit client.changed();
+        QTRY_VERIFY(confirm->property("enabled").toBool());
+        QCOMPARE(split->y(), qreal(0));
+        QCOMPARE(split->height(), filesRoot->height());
+        QQuickItem *confirmLabel = findVisualItem(confirm, QStringLiteral("confirmSyncChangesLabel"));
+        QVERIFY(confirmLabel);
+        QCOMPARE(confirmLabel->property("text").toString(), QStringLiteral("Apply"));
+        QVERIFY(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection,
+                                           Q_ARG(QQuickMouseEvent *, nullptr)));
         QCOMPARE(client.confirmRequests, 1);
         client.sharedChanges = {
             QVariantMap{{"path", "changed.txt"}, {"action", "update-placeholder"}}
@@ -836,6 +1242,9 @@ private slots:
         emit client.changed();
         emit client.sharedReviewReady();
         QTRY_COMPARE(review->property("changes").toList(), client.sharedChanges);
+        emit client.sharedSyncApplied();
+        QTRY_COMPARE(split->property("count").toInt(), 1);
+        QCOMPARE(filesRoot->property("activePath").toString(), QString());
     }
 
     void syncReviewUsesNativeSplitViewAndEmitsDecisions()
@@ -869,91 +1278,76 @@ private slots:
                                                QStringLiteral("syncReviewPage"))));
             QVERIFY(page);
             page->setProperty("orientation", orientation);
+            const QString longPath = QStringLiteral("folder/") + QString(200, QLatin1Char('a'))
+                + QStringLiteral(".txt");
             page->setProperty("changes", QVariantList{
-                QVariantMap{{"path", "folder/file.txt"}, {"action", "upload"}},
-                QVariantMap{{"path", "folder/conflict.txt"}, {"action", "conflict"}}
+                QVariantMap{{"path", longPath}, {"action", "upload"}},
+                QVariantMap{{"path", "folder/conflict.txt"}, {"action", "conflict"},
+                            {"copyLocations", QStringList{"/home/user/.AuroOo-open-test/conflict.txt"}},
+                            {"replaceLocalFolder", true}, {"restoreMissingOpenedFile", true}}
             });
 
-            QQuickItem *splitView = findVisualItem(page, QStringLiteral("syncReviewSplitView"));
-            QVERIFY(splitView);
-            QCOMPARE(splitView->property("multiPanel").toBool(),
-                     orientation == int(Qt::LandscapeOrientation));
-            const int expectedInitialCount =
-                orientation == int(Qt::LandscapeOrientation) ? 2 : 1;
-            QTRY_COMPARE(splitView->property("count").toInt(), expectedInitialCount);
-            QVERIFY(QMetaObject::invokeMethod(page, "selectChange",
-                                              Q_ARG(QVariant, QVariant(1))));
-            QTRY_COMPARE(page->property("selectedIndex").toInt(), 1);
-            QTRY_COMPARE(splitView->property("count").toInt(), 2);
-
-            QQuickItem *detailsPanel = findVisualItem(page,
-                QStringLiteral("syncChangeDetailsPanel"));
-            QVERIFY(detailsPanel);
-            QQuickItem *warning = nullptr;
-            QTRY_VERIFY((warning = findVisualItem(page,
-                QStringLiteral("syncConflictWarning"))));
-            QCOMPARE(page->property("selectedChange").toMap()
-                         .value(QStringLiteral("action")).toString(),
-                     QStringLiteral("conflict"));
-            QCOMPARE(page->property("conflictCount").toInt(), 1);
-            QCOMPARE(warning->property("text").toString(),
-                     QStringLiteral("The local and server versions differ. "
-                                    "This conflict is not resolved automatically."));
-            QQmlExpression warningShouldBeVisible(
-                QQmlEngine::contextForObject(warning), warning,
-                QStringLiteral("page.selectedChange !== null && "
-                               "page.isConflict(page.selectedChange.action)"));
-            const bool warningCondition = warningShouldBeVisible.evaluate().toBool();
-            QVERIFY2(!warningShouldBeVisible.hasError(),
-                     qPrintable(warningShouldBeVisible.error().toString()));
-            QVERIFY(warningCondition);
-            if (orientation == int(Qt::PortraitOrientation)) {
-                QVERIFY(QMetaObject::invokeMethod(page, "returnToChanges"));
-                QTRY_COMPARE(splitView->property("count").toInt(), 1);
-                QVERIFY(QMetaObject::invokeMethod(page, "selectChange",
-                                                  Q_ARG(QVariant, QVariant(1))));
-                QTRY_COMPARE(splitView->property("count").toInt(), 2);
-                QTRY_VERIFY((detailsPanel = findVisualItem(page,
-                    QStringLiteral("syncChangeDetailsPanel"))));
-                QTRY_VERIFY((warning = findVisualItem(page,
-                    QStringLiteral("syncConflictWarning"))));
-                QCOMPARE(page->property("selectedChange").toMap()
-                             .value(QStringLiteral("action")).toString(),
-                         QStringLiteral("conflict"));
-                QCOMPARE(warning->property("text").toString(),
-                         QStringLiteral("The local and server versions differ. "
-                                        "This conflict is not resolved automatically."));
-                QQmlExpression portraitWarningShouldBeVisible(
-                    QQmlEngine::contextForObject(warning), warning,
-                    QStringLiteral("page.selectedChange !== null && "
-                                   "page.isConflict(page.selectedChange.action)"));
-                const bool portraitWarningCondition =
-                    portraitWarningShouldBeVisible.evaluate().toBool();
-                QVERIFY2(!portraitWarningShouldBeVisible.hasError(),
-                         qPrintable(portraitWarningShouldBeVisible.error().toString()));
-                QVERIFY(portraitWarningCondition);
-            }
-
+            QQuickItem *firstPath = nullptr;
+            QQuickItem *firstAction = nullptr;
+            QQuickItem *secondAction = nullptr;
+            QTRY_VERIFY((firstPath = findVisualItem(page,
+                QStringLiteral("syncChangePath:0"))));
+            QTRY_VERIFY((firstAction = findVisualItem(page,
+                QStringLiteral("syncChangeAction:0"))));
+            QTRY_VERIFY((secondAction = findVisualItem(page,
+                QStringLiteral("syncChangeAction:1"))));
+            QCOMPARE(firstPath->property("text").toString(), longPath);
+            QCOMPARE(firstPath->property("elide").toInt(), int(Qt::ElideRight));
+            if (firstPath->width() > 0)
+                QTRY_VERIFY(firstPath->property("truncated").toBool());
+            QCOMPARE(firstAction->property("text").toString(), QStringLiteral("Upload"));
+            QCOMPARE(firstAction->property("color").value<QColor>(), QColor(QStringLiteral("#0a84ff")));
+            QCOMPARE(secondAction->property("text").toString(), QStringLiteral("Replace on device"));
+            QCOMPARE(secondAction->property("color").value<QColor>(), QColor(QStringLiteral("#ffcc00")));
+            if (firstPath->width() > 0)
+                QVERIFY(firstPath->x() + firstPath->width() <= firstAction->x());
+            QQuickItem *copyLocations = nullptr;
+            QTRY_VERIFY((copyLocations = findVisualItem(page,
+                QStringLiteral("syncCopyPath:1:0"))));
+            QCOMPARE(copyLocations->property("text").toString(),
+                     QStringLiteral("/home/user/.AuroOo-open-test/conflict.txt"));
+            QCOMPARE(copyLocations->property("elide").toInt(), int(Qt::ElideRight));
+            QVERIFY(copyLocations->property("visible").toBool());
+            QVERIFY(!findVisualItem(page, QStringLiteral("syncChangeDescription:0")));
             QSignalSpy accepted(page, SIGNAL(accepted()));
             QSignalSpy rejected(page, SIGNAL(rejected()));
             QQuickItem *confirm = findVisualItem(page,
-                QStringLiteral("confirmSyncChangesFromDetails"));
+                QStringLiteral("confirmSyncChanges"));
             QQuickItem *cancel = findVisualItem(page,
-                QStringLiteral("cancelSyncReviewFromDetails"));
+                QStringLiteral("cancelSyncReview"));
             QVERIFY(confirm);
             QVERIFY(cancel);
-            QTRY_VERIFY(!confirm->property("enabled").toBool());
+            QTRY_VERIFY(confirm->property("enabled").toBool());
+            QVERIFY(page->property("canAccept").toBool());
+            QVERIFY(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection,
+                                               Q_ARG(QQuickMouseEvent *, nullptr)));
+            QCOMPARE(accepted.count(), 1);
             page->setProperty("changes", QVariantList{
-                QVariantMap{{"path", "folder"}, {"action", "delete-remote-directory"}}
+                QVariantMap{{"path", "folder"}, {"action", "delete-remote-directory"}},
+                QVariantMap{{"path", "new-folder"}, {"action", "create-remote-directory"}}
             });
             QTRY_VERIFY(confirm->property("enabled").toBool());
+            QQuickItem *deleteAction = nullptr;
+            QQuickItem *createAction = nullptr;
+            QTRY_VERIFY((deleteAction = findVisualItem(page, QStringLiteral("syncChangeAction:0"))));
+            QTRY_VERIFY((createAction = findVisualItem(page, QStringLiteral("syncChangeAction:1"))));
+            QTRY_COMPARE(deleteAction->property("text").toString(), QStringLiteral("Delete from server"));
+            QCOMPARE(createAction->property("text").toString(), QStringLiteral("Create on server"));
+            QCOMPARE(createAction->property("color").value<QColor>(), QColor(QStringLiteral("#35c759")));
+            QVERIFY(deleteAction->property("color").value<QColor>()
+                    != createAction->property("color").value<QColor>());
             page->setProperty("changes", QVariantList{
                 QVariantMap{{"path", "folder/file.txt"}, {"action", "upload"}}
             });
             QTRY_VERIFY(confirm->property("enabled").toBool());
             QVERIFY(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection,
                                                Q_ARG(QQuickMouseEvent *, nullptr)));
-            QCOMPARE(accepted.count(), 1);
+            QCOMPARE(accepted.count(), 2);
             QVERIFY(QMetaObject::invokeMethod(cancel, "clicked", Qt::DirectConnection,
                                                Q_ARG(QQuickMouseEvent *, nullptr)));
             QCOMPARE(rejected.count(), 1);
@@ -1057,11 +1451,11 @@ private slots:
         QTRY_VERIFY((split = findVisualItem(view.rootObject(),
                                             QStringLiteral("fileBrowserSplitView"))));
         QCOMPARE(split->property("count").toInt(), 1);
-        QQuickItem *notification = findVisualItem(view.rootObject(),
-            QStringLiteral("sessionNoticeNotification"));
-        QVERIFY(notification);
-        QCOMPARE(notification->property("text").toString(),
-                 QStringLiteral("Restoring sign-in"));
+        QQuickItem *reconnect = findVisualItem(view.rootObject(),
+            QStringLiteral("reconnectAction"));
+        QVERIFY(reconnect);
+        QCOMPARE(reconnect->property("context").toString(),
+                 QStringLiteral("Retry connection"));
     }
 
 #endif
@@ -1164,6 +1558,75 @@ private slots:
         emit client.directoryChanged(QString());
         QCOMPARE(list->property("currentIndex").toInt(), 11);
         QCOMPARE(list->property("contentY").toReal(), position);
+    }
+
+    void pullToRefreshTargetsPanelAndCompletes()
+    {
+        for (const QSize size : {QSize(400, 800), QSize(800, 400)}) {
+            for (const bool empty : {false, true}) {
+                ProgressClient client;
+                client.emptyFolder = empty;
+                QQuickView view;
+                view.rootContext()->setContextProperty(QStringLiteral("nextcloudClient"), &client);
+                view.setResizeMode(QQuickView::SizeRootObjectToView);
+                view.resize(size);
+                const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
+                view.setSource(QUrl::fromLocalFile(source.absoluteFilePath(
+                    QStringLiteral("../../qml/pages/FileBrowserPanel.qml"))));
+                QVERIFY2(view.status() == QQuickView::Ready, qPrintable(view.errors().isEmpty()
+                         ? QString() : view.errors().first().toString()));
+                QObject *panel = view.rootObject();
+                panel->setProperty("path", QStringLiteral("folder"));
+                QSignalSpy activation(panel, SIGNAL(panelActivated(QString)));
+                QQmlExpression trigger(QQmlEngine::contextForObject(panel), panel,
+                                       QStringLiteral("fileList.PullToRefresh.fireRefresh()"));
+                trigger.evaluate();
+                QVERIFY2(!trigger.hasError(), qPrintable(trigger.error().toString()));
+                QCOMPARE(client.refreshedPaths, QStringList{QStringLiteral("folder")});
+                QCOMPARE(activation.count(), 1);
+                QCOMPARE(activation.first().first().toString(), QStringLiteral("folder"));
+                QVERIFY(panel->property("refreshing").toBool());
+                trigger.evaluate();
+                QCOMPARE(client.refreshedPaths.size(), 1);
+                QObject otherPanel;
+                emit client.directoryRefreshFinished(&otherPanel, client.refreshSequence, true);
+                QVERIFY(panel->property("refreshing").toBool());
+                emit client.directoryRefreshFinished(panel, client.refreshSequence + 1, true);
+                QVERIFY(panel->property("refreshing").toBool());
+                emit client.directoryRefreshFinished(panel, client.refreshSequence, !empty);
+                QVERIFY(!panel->property("refreshing").toBool());
+            }
+        }
+    }
+
+    void pullToRefreshHandlesOfflineAndNavigation()
+    {
+        ProgressClient client;
+        QQuickView view;
+        view.rootContext()->setContextProperty(QStringLiteral("nextcloudClient"), &client);
+        view.setResizeMode(QQuickView::SizeRootObjectToView);
+        view.resize(400, 800);
+        const QDir source = QFileInfo(QStringLiteral(WHEEL_FIXTURE_PATH)).dir();
+        view.setSource(QUrl::fromLocalFile(source.absoluteFilePath(
+            QStringLiteral("../../qml/pages/FileBrowserPanel.qml"))));
+        QVERIFY(view.status() == QQuickView::Ready);
+        QObject *panel = view.rootObject();
+        QQmlExpression trigger(QQmlEngine::contextForObject(panel), panel,
+                               QStringLiteral("fileList.PullToRefresh.fireRefresh()"));
+        trigger.evaluate();
+        QVERIFY2(!trigger.hasError(), qPrintable(trigger.error().toString()));
+        QVERIFY(panel->property("refreshing").toBool());
+        const int oldSequence = client.refreshSequence;
+        panel->setProperty("path", QStringLiteral("other"));
+        QVERIFY(!panel->property("refreshing").toBool());
+        emit client.directoryRefreshFinished(panel, oldSequence, true);
+        QVERIFY(!panel->property("refreshing").toBool());
+        client.online = false;
+        emit client.onlineReadyChanged();
+        emit client.changed();
+        trigger.evaluate();
+        QCOMPARE(client.refreshedPaths.last(), QStringLiteral("other"));
+        QVERIFY(!panel->property("refreshing").toBool());
     }
 
     void renameEditsInline()

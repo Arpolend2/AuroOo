@@ -1,9 +1,9 @@
 Name:       ru.arpolend.AuroOo
 Summary:    AuroOo file browser
 Version:    2.0.0
-Release:    1
+Release:    14
 Group:      Qt/Qt
-License:    WTFPL AND BSD-3-Clause
+License:    GPL-3.0-only AND BSD-3-Clause
 URL:        https://nextcloud.com/
 Source0:    %{name}-%{version}.tar.bz2
 
@@ -11,6 +11,7 @@ Requires:   sailfishsilica-qt5 >= 0.10.9
 Requires:   nemo-qml-plugin-notifications-qt5
 BuildRequires:  pkgconfig(auroraapp)
 BuildRequires:  pkgconfig(Qt5Core)
+BuildRequires:  pkgconfig(Qt5Concurrent)
 BuildRequires:  pkgconfig(Qt5DBus)
 BuildRequires:  pkgconfig(Qt5Gui)
 BuildRequires:  pkgconfig(Qt5Network)
